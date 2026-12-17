@@ -47,6 +47,12 @@ function Read-TuiOperationReview {
             elseif ($key.Key -eq 'End') {
                 $review.Viewport.ScrollOffset = 0
             }
+            elseif ($key.Key -eq 'UpArrow') {
+                $review.Viewport.ScrollOffset = [Math]::Min($review.Viewport.MaxScroll, $review.Viewport.ScrollOffset + 1)
+            }
+            elseif ($key.Key -eq 'DownArrow') {
+                $review.Viewport.ScrollOffset = [Math]::Max(0, $review.Viewport.ScrollOffset - 1)
+            }
             elseif ($key.Key -in @('PageUp', 'PageDown')) {
                 $null = Update-TuiEditor -View $review -Key $key -MoreKeys $false -Now ($Terminal.Now())
             }
@@ -129,16 +135,23 @@ function Get-TuiActiveRenderModel {
                 $validateRows += @($frame.AllTranscript[$firstChanged..($frame.AllTranscript.Count - 1)])
             }
         }
-        $colors = [Collections.Generic.HashSet[string]]::new([string[]]@('Default', 'Black', 'Red', 'Green', 'Yellow', 'Blue', 'Magenta', 'Cyan', 'White', 'BrightBlack', 'BrightRed', 'BrightGreen', 'BrightYellow', 'BrightBlue', 'BrightMagenta', 'BrightCyan', 'BrightWhite'), [StringComparer]::OrdinalIgnoreCase)
+        $colors = $script:TuiColors
+        $styles = $script:TuiStyles
         foreach ($row in $validateRows) {
             $text = $row.Segments.Text -join ''
             if (($text -match '[^\x20-\x7E]' ? (Get-TuiTextWidth $text) : $text.Length) -gt $frame.Width) {
                 throw 'Renderer returned an oversized row.'
             }
             foreach ($segment in $row.Segments) {
+                $style = $segment.PSObject.Properties['Style'] ? $segment.Style : ''
+                $bg = $segment.PSObject.Properties['Background'] ? $segment.Background : ''
+                $url = $segment.PSObject.Properties['Url'] ? $segment.Url : ''
                 # Printable ASCII is already safe text.
-                if ($segment.Text -isnot [string] -or -not $colors.Contains([string]$segment.Color) -or ($segment.Text -match '[^\x20-\x7E]' -and
-                        ($segment.Text.Contains("`n") -or -not [string]::Equals($segment.Text, (ConvertTo-HarnessSafeText $segment.Text), [StringComparison]::Ordinal)))) {
+                $unsafeText = $segment.Text -match '[^\x20-\x7E]' -and ($segment.Text.Contains("`n") -or -not [string]::Equals($segment.Text, (ConvertTo-HarnessSafeText $segment.Text), [StringComparison]::Ordinal))
+                if ($segment.Text -isnot [string] -or -not $colors.Contains([string]$segment.Color) -or
+                    $style -isnot [string] -or -not $styles.Contains($style) -or
+                    $bg -isnot [string] -or ($bg -and -not $colors.Contains($bg)) -or
+                    $url -isnot [string] -or ($url -and -not (Test-TuiSafeLinkUrl -Url $url)) -or $unsafeText) {
                     throw 'Renderer returned unsafe segments.'
                 }
             }
@@ -274,7 +287,11 @@ function Invoke-TuiFrontendInput {
     }
     $View.Editor.Text = ''
     $View.Editor.Cursor = 0
+    $View.Editor.SavedDraft = $null
     $View.Viewport.ScrollOffset = 0
+    if ($UserInitiated -and $Session.Persist) {
+        Save-TuiHistory -HarnessHost $HarnessHost -Session $Session -View $View -Entry $Text
+    }
     if ($LineMode -and $Text -match '^/[^\s]*$') {
         $prefix = $Text.Substring(1)
         $items = @($HarnessHost.Commands.List() | Where-Object { $_.Name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
@@ -561,7 +578,8 @@ function Read-TuiFrontendBatch {
     while (-not $View.Quit -and $read -lt 128 -and (Test-TuiTerminalInput $Terminal)) {
         $read++
         $key = Read-TuiTerminalKey $Terminal
-        if (-not [char]::IsControl($key.KeyChar) -and -not (Test-TuiControlShortcut $key)) {
+        $isAltShortcut = ($key.Modifiers -band [ConsoleModifiers]::Alt) -and -not ($key.Modifiers -band [ConsoleModifiers]::Control)
+        if (-not $View.Editor.PasteSequence -and -not $View.Editor.Search -and -not $View.Editor.ChordPrefix -and -not $View.Completion.PathLive -and -not $isAltShortcut -and -not [char]::IsControl($key.KeyChar) -and -not (Test-TuiControlShortcut $key)) {
             $null = $text.Append($key.KeyChar); $View.InputRevision++; $View.Dirty = $true; continue
         }
         if ($text.Length) {
@@ -579,7 +597,7 @@ function Read-TuiFrontendBatch {
             $View.Editor.Text = ''; $View.Editor.Cursor = 0
             $View.StatusBar.Text = 'Note queued for the agent run'; $View.Dirty = $true
         }
-        elseif ($action -and $action.Action -in @('Send', 'Review', 'Shortcut')) {
+        elseif ($action -and $action.Action -in @('Send', 'Review', 'Shortcut', 'ExternalEditor')) {
             if ($action.Action -ceq 'Send' -and $action.Prompt.Trim() -match '^/(mode|permissions|agent)\s+\S|^/config\s+set\s+Autonomy\s') {
                 if ($Cancellation) {
                     $Cancellation.Cancel()
@@ -595,6 +613,132 @@ function Read-TuiFrontendBatch {
     }
     if ($text.Length) {
         Add-TuiEditorText $View ($text.ToString())
+    }
+}
+function Split-TuiEditorCommand {
+    [CmdletBinding()]
+    param([string]$Command)
+    $tokens = [Collections.Generic.List[string]]::new()
+    $current = [Text.StringBuilder]::new()
+    $quote = [char]0
+    for ($i = 0; $i -lt $Command.Length; $i++) {
+        $ch = $Command[$i]
+        if ($quote -ne [char]0) {
+            if ($ch -eq $quote) {
+                $quote = [char]0
+            }
+            else {
+                $null = $current.Append($ch)
+            }
+        }
+        elseif ($ch -eq '"' -or $ch -eq "'") {
+            $quote = $ch
+        }
+        elseif ([char]::IsWhiteSpace($ch)) {
+            if ($current.Length -gt 0) {
+                $tokens.Add($current.ToString())
+                $null = $current.Clear()
+            }
+        }
+        else {
+            $null = $current.Append($ch)
+        }
+    }
+    if ($current.Length -gt 0) {
+        $tokens.Add($current.ToString())
+    }
+    $tokens.ToArray()
+}
+function Invoke-TuiExternalEditor {
+    [CmdletBinding()]
+    param($View, $Terminal)
+    $editorCmd = if (-not [string]::IsNullOrWhiteSpace($env:VISUAL)) {
+        $env:VISUAL.Trim()
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:EDITOR)) {
+        $env:EDITOR.Trim()
+    }
+    else {
+        ''
+    }
+    if (-not $editorCmd -and -not $View.ExternalEditor) {
+        $View.StatusBar.Text = 'Set VISUAL or EDITOR to edit externally'
+        $View.Dirty = $true
+        return $false
+    }
+    $tempPath = Join-Path ([IO.Path]::GetTempPath()) ('pwsh-harness-edit-' + [guid]::NewGuid().ToString('N') + '.md')
+    $original = $View.Editor.Text
+    $restored = $false
+    try {
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($original)
+        Write-HarnessAtomicFile -Path $tempPath -Bytes $bytes -Private
+        $Terminal.Restore()
+        $restored = $true
+        $exitCode = 0
+        if ($View.ExternalEditor) {
+            $null = & $View.ExternalEditor $editorCmd $tempPath
+        }
+        else {
+            $parts = @(Split-TuiEditorCommand -Command $editorCmd)
+            if (-not $parts.Count) {
+                $View.StatusBar.Text = 'Set VISUAL or EDITOR to edit externally'
+                return $false
+            }
+            $start = [Diagnostics.ProcessStartInfo]::new($parts[0])
+            $start.UseShellExecute = $false
+            for ($i = 1; $i -lt $parts.Count; $i++) {
+                $start.ArgumentList.Add($parts[$i])
+            }
+            $start.ArgumentList.Add($tempPath)
+            $process = [Diagnostics.Process]::Start($start)
+            if (-not $process) {
+                throw "Could not start editor '$($parts[0])'."
+            }
+            try {
+                $process.WaitForExit()
+                $exitCode = $process.ExitCode
+            }
+            finally {
+                $process.Dispose()
+            }
+        }
+        if ($exitCode -ne 0) {
+            $View.StatusBar.Text = "Editor exited with code $exitCode"
+            return $false
+        }
+        if ([IO.File]::Exists($tempPath) -and -not (Test-HarnessLinkItem -Item ([IO.FileInfo]::new($tempPath)))) {
+            $updated = (Read-HarnessTextFile -Path $tempPath -MaximumBytes 1048576 -NoHardLinks).Text.Replace("`r`n", "`n").Replace("`r", "`n")
+            if (-not $original.EndsWith("`n", [StringComparison]::Ordinal) -and $updated.EndsWith("`n", [StringComparison]::Ordinal)) {
+                $updated = $updated.Substring(0, $updated.Length - 1)
+            }
+            if (-not [string]::Equals($updated, $original, [StringComparison]::Ordinal)) {
+                Save-TuiEditorUndo -View $View -Kind 'ExternalEditor' -Force
+                $View.Editor.Text = $updated
+                $View.Editor.Cursor = $updated.Length
+            }
+            $View.StatusBar.Text = 'Ready'
+            return $true
+        }
+        $false
+    }
+    catch {
+        $View.StatusBar.Text = Get-TuiSingleLine -Text ("Editor failed: $($_.Exception.Message)") -Width 80 -Ascii $View.StatusBar.Ascii
+        $false
+    }
+    finally {
+        try {
+            if ([IO.File]::Exists($tempPath)) {
+                [IO.File]::Delete($tempPath)
+            }
+        }
+        catch {
+            Write-Verbose "Could not delete temporary editor file: $_"
+        }
+        if ($restored) {
+            $Terminal.Enter(-not $View.StatusBar.Inline)
+            $Terminal.Previous = $null
+        }
+        $View.Dirty = $true
     }
 }
 function Read-TuiRenderInput {

@@ -59,6 +59,14 @@ profile or explicit reasoning effort; older models use their API defaults and re
 explicit thinking-level requests locally. Images, audio and Google-hosted tools are
 outside the harness's coding interface. Offline protocol tests do not qualify live model behavior.
 
+### OpenAI Responses API
+
+Use `Provider=OpenAIResponses` for the Responses API (`POST {BaseUrl}/v1/responses`, streaming, `store: false`).
+It defaults to base URL `https://api.openai.com`, key variable `OPENAI_API_KEY` (`OpenAIResponses.ApiKeyEnvironment` selects another) and an
+unverified model id; set `Model` explicitly. Key precedence and origin binding match the Gemini adapter. Reasoning items, including their encrypted
+content, stay in private replay state and are resent unchanged; `prompt_cache_key` is a hash of the session id. Offline protocol tests do not
+qualify live model behavior.
+
 Thought signatures and hidden response parts stay in private provider state and survive
 an in-process reload. Journals contain opaque references. If that state is unavailable
 after process restart, historical signed tool exchanges become plain context with their
@@ -258,12 +266,17 @@ or keep the sent prefix identical so the provider can cache it.
 - `Agent.CompactTokens` (0 to 10,000,000): when the estimated request passes the
   smaller of this value and the input budget, older tool batches are replaced by
   a short summary and superseded results are dropped, down to half of
-  `Agent.CompactTokens`. Because compaction happens only at those points, the
+  `Agent.CompactTokens`. With `0` the trigger is 85% of the request budget (the
+  input budget less reserve and tool schemas), with the same half-way target. Because compaction happens only at those points, the
   request prefix stays byte-identical in between, which is what lets provider
   prompt caching work. A lower value means smaller requests at every step but
-  more frequent summaries; `0` compacts only when the hard input budget is hit.
-- `Agent.InputTokenBudget` (1 to 10,000,000) is the largest request an agent
-  step may send, after reserving `InputTokenReservePercent` (0 to 90, default
+  more frequent summaries.
+- `Agent.InputTokenBudget` (0 to 10,000,000) is the largest request an agent
+  step may send. `0` (the default) is automatic: the known context window
+  (`ContextWindowTokens` or the profile's) less `MaxTokens`, or 65,536 when no
+  window is known; a positive value is used as written, still capped by the
+  known window. Larger requests cost more per step; set a value to cap it. The
+  limit is applied after reserving `InputTokenReservePercent` (0 to 90, default
   10) for estimation error and the tool schemas. If the request cannot be made
   to fit, nothing is sent and the run stops with an "input too large" message.
 - `Agent.HistoryTokenBudget` (default 32,768) caps the earlier conversation
@@ -446,9 +459,9 @@ Entries match `[A-Za-z0-9._:/*-]`, up to 128 characters.
 | `Agent.MaxToolCalls` | 1 to 1024 | `64` | Tool calls per run. |
 | `Agent.MaxRunSeconds` | 1 to 86400 | `900` | Wall-clock limit per run. |
 | `Agent.MaxTotalTokens` | 1 to 100,000,000 | `1000000` | Charged-token ceiling per run. |
-| `Agent.InputTokenBudget` | 1 to 10,000,000 | `65536` | Largest agent request. |
+| `Agent.InputTokenBudget` | 0 to 10,000,000 | `0` | Largest agent request; `0` is the known window less output, else 65,536. |
 | `Agent.HistoryTokenBudget` | integer >= 0 | `32768` | Earlier conversation replayed into agent runs. |
-| `Agent.CompactTokens` | 0 to 10,000,000 | `0` | Compaction trigger; `0` compacts only at the input budget. |
+| `Agent.CompactTokens` | 0 to 10,000,000 | `0` | Compaction trigger; `0` compacts at 85% of the request budget. |
 | `Agent.CheckInToolCalls` | 0 to 1024 | `25` | Progress check every N tool calls; `0` off. |
 | `Agent.CheckInTokens` | 0 to 100,000,000 | `250000` | Progress check every N charged tokens; `0` off. |
 | `Agent.StallSteps` | 0 to 64 | `4` | Steps without progress before a stall message; `0` off. |
@@ -480,6 +493,8 @@ Entries match `[A-Za-z0-9._:/*-]`, up to 128 characters.
 | `Agent.MaxReadBytes` | 1 to 1,048,576 | `16384` | Bytes returned per read. |
 | `Agent.MaxCaptureBytes` | 1 to 16,777,216 | `1048576` | Captured command output limit. |
 | `Agent.RewindMaxBytes` | 0 to 1,073,741,824 | `67108864` | Workspace snapshot size for rewind. |
+| `Agent.WebFetch` | boolean | `false` | Offers the `web_fetch` tool (public http(s) pages only, text returned as untrusted content; Approve mode approves each URL). |
+| `Hooks` | object | `{}` | Your hook commands by event; see Hooks in the README. Project `.agents/hooks.json` hooks also need `/hooks trust`. |
 | `Continuation.MaxResults` | 1 to 64 | `6` | Captured results carried into a continuation. |
 | `Continuation.MaxGoalChars` | 1 to 1,048,576 | `4000` | Goal text carried into a continuation. |
 | `Continuation.MaxResultChars` | 1 to 1,048,576 | `1000` | Characters kept per carried result. |
@@ -551,6 +566,9 @@ Entries match `[A-Za-z0-9._:/*-]`, up to 128 characters.
 | `Session.MaxAuditRecords` | 16 to 65536 | `4096` | Session journal record limit. |
 | `ExtensionPaths` | array of paths | `[]` | Extra extension folders; each needs source-bound approval. |
 | `Extensions` | object | `{"Disabled": []}` | `Disabled` lists extension names to skip. |
+| `Mcp.Servers` | object | `{}` | Per-user stdio MCP servers: name -> `{ "Command", "Args", "Env", "Cwd" }`. `Env` maps a child variable to the *name* of a harness environment variable whose value is passed at start; no values are stored. Nothing starts until `/mcp trust <name>`. |
+| `Mcp.ToolTimeoutSeconds` | 1 to 86400 | `120` | Per MCP tool call, also bounded by the agent run deadline. A timed-out call is cancelled and its server stopped. |
+| `Mcp.StartTimeoutSeconds` | 1 to 600 | `30` | Bound for each MCP start-up request (`initialize`, each `tools/list` page). |
 | `Tui.Ascii` | boolean | `false` | ASCII-only drawing. |
 | `Tui.Inline` | boolean | `true` | Draw inline in the terminal; `false` uses the full-screen terminal mode. |
 | `Tui.ContinueAfterAction` | boolean | `true` | After a slash command you type completes a pending action, automatically sends `/continue --auto` so the model sees the result. |

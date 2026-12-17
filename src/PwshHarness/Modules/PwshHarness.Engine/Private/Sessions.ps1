@@ -1,5 +1,76 @@
 #Requires -Version 7.6
 $script:AuditSizes = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+$script:RestoredTranscripts = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+$script:SessionTimings = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+function Set-EngineSessionTiming {
+    [CmdletBinding()]
+    param($State, $Timing = $null)
+    if ($null -eq $State) {
+        return
+    }
+    $null = $script:SessionTimings.Remove($State)
+    if ($null -ne $Timing) {
+        $script:SessionTimings.Add($State, $Timing)
+    }
+}
+function Get-EngineSessionTiming {
+    [CmdletBinding()]
+    param($State)
+    $timing = $null
+    if ($null -ne $State -and $script:SessionTimings.TryGetValue($State, [ref]$timing)) {
+        return $timing
+    }
+    $null
+}
+function Get-EngineCheckpointPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Config, [string]$SessionId)
+    Assert-EngineSessionId $SessionId
+    Join-Path ([string]$Config.SessionDirectory) "$SessionId.checkpoint.json"
+}
+function Get-EngineSessionCheckpoint {
+    [CmdletBinding()]
+    param($Store, [string]$SessionId, [hashtable]$Config = $null, [switch]$RawJson)
+    Assert-EngineHostActive $Store
+    Assert-EngineSessionId $SessionId
+    $targetConfig = ($Config -and $Config.ContainsKey('SessionDirectory') -and $Config.SessionDirectory) ? $Config : $Store.Config
+    $path = Get-EngineCheckpointPath -Config $targetConfig -SessionId $SessionId
+    if (-not [IO.File]::Exists($path)) {
+        return $null
+    }
+    $snapshot = Read-HarnessTextFile -Path $path -MaximumBytes 4194304 -NoHardLinks
+    $data = ConvertFrom-Json -InputObject $snapshot.Text -AsHashtable -Depth 64 -DateKind String -ErrorAction Stop
+    if ($data -isnot [Collections.IDictionary] -or $data['Version'] -ne 1 -or [string]$data['SessionId'] -cne $SessionId) {
+        throw 'Invalid session checkpoint.'
+    }
+    foreach ($forbidden in @('Autonomy', 'Activation', 'Auto', 'Credentials', 'ApiKey')) {
+        $data.Remove($forbidden)
+    }
+    if ($RawJson) {
+        return $snapshot.Text
+    }
+    New-HarnessFrozen $data
+}
+function Remove-EngineSessionCheckpoint {
+    [CmdletBinding()]
+    param([hashtable]$Config, [string]$SessionId)
+    if (-not $Config -or -not $Config.ContainsKey('SessionDirectory') -or -not $Config.SessionDirectory -or -not (Test-EngineSessionId $SessionId)) {
+        return
+    }
+    $path = Join-Path ([string]$Config.SessionDirectory) "$SessionId.checkpoint.json"
+    if ([IO.File]::Exists($path)) {
+        try {
+            $item = Get-EngineSessionFile $path
+            if ($item) {
+                [IO.File]::Delete($path)
+            }
+        }
+        catch {
+            Write-Verbose "Failed to remove session checkpoint: $($_.Exception.Message)"
+        }
+    }
+}
 function Get-EngineAuditSize {
     [CmdletBinding()]
     param($State)
@@ -10,7 +81,7 @@ function Get-EngineAuditSize {
         ($records.Count -and (-not [object]::ReferenceEquals($size.First, $records[0]) -or -not [object]::ReferenceEquals($size.Last, $records[-1])))) {
         $size = @{ Records = $records.Count; Bytes = 0L; First = $null; Last = $null }
         foreach ($record in $records) {
-            $size.Bytes += [Text.Encoding]::UTF8.GetByteCount(($record | ConvertTo-Json -Depth 30 -Compress)) + 1L
+            $size.Bytes += [Text.Encoding]::UTF8.GetByteCount(($record | ConvertTo-Json -Depth 64 -Compress)) + 1L
         }
         if ($records.Count) {
             $size.First = $records[0]; $size.Last = $records[-1]
@@ -186,32 +257,69 @@ function Repair-EngineSessionTail {
 }
 function Add-EngineTranscript {
     [CmdletBinding()]
-    param($State, [string]$Role, [string]$Text, [object]$Metadata = $null)
-    $previous = Enter-EngineAgentTiming Journal
+    param($State, [string]$Role, [string]$Text, [object]$Metadata = $null, [string]$Time = '')
+    $timing = Get-EngineSessionTiming -State $State
+    $previous = Enter-EngineAgentTiming -Timing $timing -Name Journal
     try {
-        Write-EngineTranscriptEntry -State $State -Role $Role -Text $Text -Metadata $Metadata
+        Write-EngineTranscriptEntry -State $State -Role $Role -Text $Text -Metadata $Metadata -Time $Time
     }
     finally {
-        $null = Enter-EngineAgentTiming $previous
+        $null = Enter-EngineAgentTiming -Timing $timing -Name $previous
     }
+}
+function Remove-EngineReplayMetadata {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Metadata is a mass noun; the analyzer reads its final s as a plural.')]
+    [CmdletBinding()]
+    param([object]$Metadata)
+    if ($Metadata -is [Collections.IDictionary]) {
+        if (-not $Metadata.Contains('Replay')) {
+            return $null
+        }
+        $copy = [ordered]@{}
+        foreach ($key in @($Metadata.psbase.Keys)) {
+            if ($key -cne 'Replay') {
+                $copy[$key] = $Metadata[$key]
+            }
+        }
+        return $copy
+    }
+    if ($Metadata -and $Metadata.PSObject.Properties['Replay']) {
+        $copy = [ordered]@{}
+        foreach ($property in $Metadata.PSObject.Properties) {
+            if ($property.Name -cne 'Replay') {
+                $copy[$property.Name] = $property.Value
+            }
+        }
+        return [pscustomobject]$copy
+    }
+    $null
 }
 function Write-EngineTranscriptEntry {
     [CmdletBinding()]
-    param($State, [string]$Role, [string]$Text, [object]$Metadata)
+    param($State, [string]$Role, [string]$Text, [object]$Metadata, [string]$Time = '')
     Assert-EngineSessionId $State.SessionId
     $audit = Get-EngineAuditSize $State
     if (-not $State.Busy) {
         Assert-EngineAuditAdmission $State
     }
     $entry = [pscustomobject]@{
-        Time     = [datetime]::UtcNow.ToString('o')
+        Time     = ($Time ? $Time : [datetime]::UtcNow.ToString('o'))
         Role     = $Role
         Text     = $Text
         Metadata = (Copy-EngineAuditMetadata $Metadata)
     }
-    $json = ($entry | ConvertTo-Json -Depth 30 -Compress) + "`n"
+    $json = ($entry | ConvertTo-Json -Depth 64 -Compress) + "`n"
+    $entryBytes = [Text.Encoding]::UTF8.GetByteCount($json)
+    if ($audit.Bytes + $entryBytes -ge $State.Config.'Session.MaxAuditBytes') {
+        $withoutReplay = Remove-EngineReplayMetadata -Metadata $entry.Metadata
+        if ($null -ne $withoutReplay) {
+            $entry.Metadata = $withoutReplay
+            $json = ($entry | ConvertTo-Json -Depth 64 -Compress) + "`n"
+            $entryBytes = [Text.Encoding]::UTF8.GetByteCount($json)
+        }
+    }
     if (-not $State.Busy -or $Role -ceq 'user') {
-        Assert-EngineAuditAdmission $State ([Text.Encoding]::UTF8.GetByteCount($json))
+        Assert-EngineAuditAdmission -State $State -AdditionalBytes $entryBytes
     }
     if ($State.Persist) {
         $stream = $null
@@ -252,13 +360,15 @@ function Write-EngineTranscriptEntry {
     }
     $State.Transcript.Add($entry)
     $audit.Records = $State.Transcript.Count
-    $audit.Bytes += [Text.Encoding]::UTF8.GetByteCount($json)
+    $audit.Bytes += $entryBytes
     $audit.First = $State.Transcript[0]; $audit.Last = $entry
 }
 function Read-EngineSession {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Handler signature: the engine passes this argument to every handler of this kind.')]
     [CmdletBinding()]
     param($Store, [hashtable]$Config, [string]$Id)
+    if ($Store) {
+        Assert-EngineHostActive $Store
+    }
     if ($Id) {
         Assert-EngineSessionId $Id
     }
@@ -287,13 +397,19 @@ function Read-EngineSession {
     if (-not $item) {
         throw "Session '$Id' does not exist."
     }
-    if ($item.Length -ge $Config.'Session.MaxAuditBytes') {
+    $maxBytes = [long]$Config.'Session.MaxAuditBytes'
+    $overLimit = $item.Length -ge $maxBytes
+    $overrunCap = [int][Math]::Min(268435456L, $maxBytes + 8MB)
+    if ($item.Length -gt $overrunCap) {
         throw 'Session audit limit reached while restoring. Keep the journal and explicitly increase Session.MaxAuditBytes before resuming. The current conversation was preserved.'
     }
-    $snapshot = Read-HarnessFileByte $file $Config.'Session.MaxAuditBytes'
+    $snapshot = Read-HarnessFileByte -Path $file -MaximumBytes ($overLimit ? $overrunCap : [int]$maxBytes)
     $text = [Text.Encoding]::UTF8.GetString($snapshot.Bytes).TrimStart([char]0xFEFF)
     $reader = [IO.StringReader]::new($text)
     $count = 0
+    $bytesRead = 0L
+    $finalizationRoles = @('assistant', 'agent-stop', 'agent-not-executed', 'history-note', 'request-failure', 'tool-result', 'tool-read', 'agent-usage', 'run', 'approval')
+    $restored = [Collections.Generic.List[object]]::new()
     try {
         while ($null -ne ($line = $reader.ReadLine())) {
             if (-not $line.Trim()) {
@@ -303,24 +419,40 @@ function Read-EngineSession {
             if ($count -gt $Config.'Session.MaxAuditRecords') {
                 throw 'Session audit limit reached while restoring. Keep the journal and explicitly increase Session.MaxAuditRecords before resuming. The current conversation was preserved.'
             }
+            $lineBytes = [Text.Encoding]::UTF8.GetByteCount($line) + 1L
             try {
-                $entry = $line | ConvertFrom-Json -ErrorAction Stop
+                $entry = $line | ConvertFrom-Json -Depth 64 -ErrorAction Stop
             }
             catch {
+                if ($overLimit) {
+                    throw 'Session audit limit reached while restoring. Keep the journal and explicitly increase Session.MaxAuditBytes before resuming. The current conversation was preserved.'
+                }
                 if ($reader.Peek() -eq -1 -and -not $text.EndsWith("`n") -and -not $text.EndsWith("`r")) {
                     break
                 }
                 throw
             }
+            if ($overLimit) {
+                $role = ($entry -and $entry.PSObject.Properties['Role'] -and $entry.Role -is [string]) ? $entry.Role : ''
+                if (-not $role -or ($role -ceq 'user' -and $bytesRead + $lineBytes -ge $maxBytes) -or
+                    ($bytesRead -ge $maxBytes -and $role -cnotin $finalizationRoles)) {
+                    throw 'Session audit limit reached while restoring. Keep the journal and explicitly increase Session.MaxAuditBytes before resuming. The current conversation was preserved.'
+                }
+            }
+            $bytesRead += $lineBytes
             if ($entry.PSObject.Properties['Metadata']) {
                 $entry.Metadata = Copy-EngineAuditMetadata $entry.Metadata
             }
-            $entry
+            $restored.Add($entry)
         }
     }
     finally {
         $reader.Dispose()
     }
+    if ($restored.Count) {
+        $script:RestoredTranscripts.AddOrUpdate($restored[0], $restored.Count)
+    }
+    $restored.ToArray()
 }
 function Assert-EngineSessionOwner {
     [CmdletBinding()]

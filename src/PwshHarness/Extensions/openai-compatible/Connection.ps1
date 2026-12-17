@@ -12,7 +12,7 @@ function Initialize-OpenAIProviderConnection {
         $prompted = $true
     }
     $null = Get-HarnessCredentialOrigin $config.BaseUrl
-    if (-not (& $Context.HasCredential)) {
+    if (-not ([uri]$config.BaseUrl).IsLoopback -and -not (& $Context.HasCredential)) {
         if ($Context.Interactive) {
             & $Context.PromptCredential
         }

@@ -34,3 +34,29 @@ function Resolve-HarnessAgentSelection {
     }
     [pscustomobject]@{ Mode = $mode; Source = $source; Options = $Options }
 }
+function Merge-HarnessCliFlagOption {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][hashtable]$Options, [Parameter(Mandatory)][hashtable]$BoundParameters)
+    $merged = $Options.Clone()
+    if ($BoundParameters.ContainsKey('MaxSteps')) {
+        $merged['Agent.MaxSteps'] = [int]$BoundParameters['MaxSteps']
+    }
+    if ($BoundParameters.ContainsKey('TimeoutSeconds')) {
+        $timeout = [int]$BoundParameters['TimeoutSeconds']
+        $merged['TimeoutSeconds'] = $timeout
+        $merged['Agent.MaxRunSeconds'] = $timeout
+    }
+    if ($BoundParameters.ContainsKey('SystemPrompt')) {
+        $merged['SystemPrompt'] = [string]$BoundParameters['SystemPrompt']
+    }
+    if ($BoundParameters.ContainsKey('AllowedTools')) {
+        $tools = @([string[]]$BoundParameters['AllowedTools'] | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $merged['Agent.AllowedTools'] = [string[]]$tools
+    }
+    if ($BoundParameters.ContainsKey('OptionalExtensions')) {
+        $optional = @([string[]]$BoundParameters['OptionalExtensions'] | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $merged['Extensions.Optional'] = [string[]]$optional
+    }
+    $merged
+}

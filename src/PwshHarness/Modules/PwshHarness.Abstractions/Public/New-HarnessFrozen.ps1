@@ -10,11 +10,18 @@ function New-HarnessFrozen {
     #>
     [CmdletBinding()]
     param([AllowNull()][object]$Value, [string]$CacheKey)
-    if ($CacheKey -and $script:FrozenValues.ContainsKey($CacheKey)) {
-        return , $script:FrozenValues[$CacheKey]
+    if ($CacheKey -and $script:FrozenValues.Contains($CacheKey)) {
+        $cached = $script:FrozenValues[$CacheKey]
+        $script:FrozenValues.Remove($CacheKey)
+        $script:FrozenValues[$CacheKey] = $cached
+        return , $cached
     }
     $frozen = Copy-HarnessFrozenData $Value
     if ($CacheKey -and $null -ne $Value) {
+        $limit = [Math]::Max(1, [int]$script:FrozenValueLimit)
+        while ($script:FrozenValues.Count -ge $limit) {
+            $script:FrozenValues.RemoveAt(0)
+        }
         $script:FrozenValues[$CacheKey] = $frozen
     }
     return , $frozen

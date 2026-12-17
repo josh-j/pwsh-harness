@@ -4,10 +4,8 @@
     MaxOutputTokens          = 65536
     Temperature              = 0.2
     MergeSystemMessages      = $true
-    # On the six shared historical tasks low passed 9 of 12 for $0.05 a round and medium 17 of 18 for $0.12-0.15
-    # (h-hist-17/18 against h-hist-11/12/15; Codex exec at medium: 9 of 18, $0.04). Medium's extra reasoning went
-    # to more reads and checks; Agent.StepReasoning=medium restores it.
-    ReasoningEffort          = 'low'
+    # Prefer the higher observed completion rate; callers may explicitly select Agent.StepReasoning=low.
+    ReasoningEffort          = 'medium'
     'Agent.MaxSteps'         = 256
     'Agent.MaxRunSeconds'    = 3600
     'Agent.MaxToolCalls'     = 1024

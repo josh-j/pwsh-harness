@@ -159,6 +159,7 @@ function Format-FlashPresentationResult {
 $script:FlashPresentationDescriptor = @{
     Id                       = 'flash'
     Names                    = [string[]](@($script:FlashTools.Name) + @($script:FlashSearchTools.Name))
+    CanonicalNames           = @{ replace_file_content = 'edit'; write_to_file = 'write'; run_command = 'pwsh' }
     Schemas                  = @($script:FlashTools) + @($script:FlashSearchTools)
     Retired                  = Get-FlashPresentationRetiredArgument
     # A small reserve covers wire framing that per-message estimates approximate; at 0 a full history overshoots admission.

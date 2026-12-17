@@ -10,6 +10,7 @@ function Register-EngineCredential {
     }
     $null = Register-EngineSecretPattern $Store @([Net.NetworkCredential]::new('', $Key).Password)
 }
+$script:SecretPatternLimit = 512
 function Register-EngineSecretPattern {
     [CmdletBinding()]
     param($Store, [string[]]$Values)
@@ -17,14 +18,46 @@ function Register-EngineSecretPattern {
     $patterns += @(foreach ($value in $patterns) {
             Get-HarnessSecretPattern $value | Select-Object -Skip 1
         })
+    if (-not $Store.ContainsKey('SecretPatternOrder')) {
+        $Store.SecretPatternOrder = [Collections.Generic.List[string]]::new()
+    }
+    $order = $Store.SecretPatternOrder
+    $limit = [Math]::Max(1, [int]$script:SecretPatternLimit)
+    # Keep live session credentials near MRU so stale rotated secrets are evicted first.
+    $active = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($Store['Credentials']) {
+        foreach ($entry in $Store.Credentials) {
+            $raw = [Net.NetworkCredential]::new('', $entry.Value).Password
+            if ($raw) {
+                foreach ($item in @(Get-HarnessSecretPattern $raw)) {
+                    $null = $active.Add($item)
+                }
+            }
+        }
+    }
     foreach ($pattern in $patterns) {
         if ($Store.SecretPatterns.Contains($pattern)) {
+            $null = $order.Remove($pattern)
+            $order.Add($pattern)
             continue
         }
-        if ($Store.SecretPatterns.Count -ge 512) {
-            throw 'Resolved credential retention limit reached.'
+        while ($Store.SecretPatterns.Count -ge $limit -and $order.Count) {
+            $evictIndex = -1
+            for ($i = 0; $i -lt $order.Count; $i++) {
+                if (-not $active.Contains($order[$i])) {
+                    $evictIndex = $i
+                    break
+                }
+            }
+            if ($evictIndex -lt 0) {
+                $evictIndex = 0
+            }
+            $oldest = $order[$evictIndex]
+            $order.RemoveAt($evictIndex)
+            $null = $Store.SecretPatterns.Remove($oldest)
         }
         $null = $Store.SecretPatterns.Add($pattern)
+        $order.Add($pattern)
     }
     return , $patterns
 }
@@ -223,7 +256,7 @@ function New-EngineExtensionTrust {
                 throw 'Invalid extension grants.'
             }
             foreach ($grant in $document.Grants) {
-                if ($grant.Extension -isnot [string] -or $grant.Name -isnot [string] -or $grant.Kind -cnotin @('Tool', 'Credential') -or
+                if ($grant.Extension -isnot [string] -or $grant.Name -isnot [string] -or $grant.Kind -cnotin @('Tool', 'Credential', 'Policy') -or
                     $grant.SourceHash -cnotmatch '^[0-9a-f]{64}$' -or $grant.Auto -isnot [bool]) {
                     throw 'Invalid extension grant.'
                 }
@@ -250,21 +283,23 @@ function New-EngineExtensionTrust {
             throw 'Unknown loaded extension.'
         }
         New-HarnessFrozen @{ Extension = $Extension; SourceHash = (& $hash $record.Directory); LoadedSourceHash = $record.SourceHash
-            Tools   = @($Store.Points.AgentTools.Values | Where-Object Extension -CEQ $Extension | ForEach-Object { @{ Name = $_.Name; Policy = $_.Policy; AutoAuthorizable = $_.AutoAuthorizable } })
-            Origins = @($record.Manifest.CredentialOrigins)
+            Tools    = @($Store.Points.AgentTools.Values | Where-Object Extension -CEQ $Extension | ForEach-Object { @{ Name = $_.Name; Policy = $_.Policy; AutoAuthorizable = $_.AutoAuthorizable } })
+            Origins  = @($record.Manifest.CredentialOrigins)
+            Policies = @($Store.Points.RunPolicies.Values | Where-Object Extension -CEQ $Extension | ForEach-Object { @{ Name = $_.Name; Order = $_.Order; Description = $_.Description } })
         }
     }.GetNewClosure()
     $api | Add-Member ScriptMethod Approve {
         param([string]$Extension, [string]$Kind, [string]$Name, [string]$SourceHash, [string]$Confirmation)
         & $active $Store
         $record = $Store.Loaded[$Extension]
-        if (-not $record -or $record.Manifest.Name -cne $Extension -or $Kind -cnotin @('Tool', 'Credential') -or $Confirmation -cne "APPROVE $Kind $Extension $Name $SourceHash" -or
+        if (-not $record -or $record.Manifest.Name -cne $Extension -or $Kind -cnotin @('Tool', 'Credential', 'Policy') -or $Confirmation -cne "APPROVE $Kind $Extension $Name $SourceHash" -or
             $SourceHash -cnotmatch '^[0-9a-f]{64}$' -or $record.SourceHash -cne $SourceHash -or (& $hash $record.Directory) -cne $SourceHash) {
             throw 'Explicit approval must match the loaded and current extension source.'
         }
         if (($Kind -ceq 'Tool' -and (-not $Store.Points.AgentTools.ContainsKey($Name) -or $Store.Points.AgentTools[$Name].Extension -cne $Extension -or $Store.Points.AgentTools[$Name].Name -cne $Name)) -or
-            ($Kind -ceq 'Credential' -and $Name -cnotin $record.Manifest.CredentialOrigins)) {
-            throw 'Undeclared tool or credential origin.'
+            ($Kind -ceq 'Credential' -and $Name -cnotin $record.Manifest.CredentialOrigins) -or
+            ($Kind -ceq 'Policy' -and (-not $Store.Points.RunPolicies.ContainsKey($Name) -or $Store.Points.RunPolicies[$Name].Extension -cne $Extension -or $Store.Points.RunPolicies[$Name].Name -cne $Name))) {
+            throw 'Undeclared tool, policy or credential origin.'
         }
         if ($Store.Grants.Count -ge 256) {
             throw 'Extension grant limit reached.'

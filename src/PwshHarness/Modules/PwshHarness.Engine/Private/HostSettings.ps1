@@ -48,8 +48,9 @@ function New-EngineHostStore {
     }
     $store.NativeContextPaths = [Runtime.CompilerServices.ConditionalWeakTable[object, string]]::new()
     $store.ConfigProfiles = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+    $store.SecretPatternOrder = [Collections.Generic.List[string]]::new()
     foreach ($category in @('Providers', 'RequestMiddleware', 'ResponseProcessors', 'Critics', 'Fixers', 'TokenEstimators', 'RepairPolicies', 'Commands', 'Actions',
-            'Services', 'Examples', 'SamplingPolicies', 'QueryExpanders', 'Chunkers', 'Retrievers', 'Embedders', 'HistoryCompactors', 'ContextSources', 'Renderers', 'Highlighters', 'AgentTools', 'RunPolicies', 'Languages', 'Events', 'Settings', 'TargetProfiles', 'EventSchemas')) {
+            'Services', 'Examples', 'SamplingPolicies', 'QueryExpanders', 'Chunkers', 'Retrievers', 'Embedders', 'HistoryCompactors', 'ContextSources', 'Renderers', 'Highlighters', 'AgentTools', 'RunPolicies', 'CodeIntelligence', 'PlatformAdapters', 'Languages', 'Events', 'Settings', 'TargetProfiles', 'EventSchemas')) {
         $store.Points[$category] = @{}
     }
     Initialize-EngineEventSchema $store
@@ -79,6 +80,7 @@ function New-EngineHostStore {
         Extensions                     = @{
             Disabled = @()
         }
+        'Extensions.Optional'          = [string[]]@()
         ExtensionPaths                 = $Context['ExtensionPaths']
         DataDirectory                  = $Context['DataDirectory']
         'Session.MaxAuditBytes'        = 16777216
@@ -102,7 +104,7 @@ function New-EngineHostStore {
         'Agent.CodeSearchRanked'       = $false
         'Agent.CodeSearchHybrid'       = $false
         'Agent.SearchEmbeddingMaxCost' = 0.0
-        'Agent.InputTokenBudget'       = 65536
+        'Agent.InputTokenBudget'       = 0
         'Agent.CompactTokens'          = 0
         'Agent.RewindMaxBytes'         = 67108864
         'Agent.ExploreModel'           = ''
@@ -124,6 +126,7 @@ function New-EngineHostStore {
         'Agent.StepReasoning'          = 'off'
         'Agent.MaxRunSeconds'          = 900
         'Agent.MaxTotalTokens'         = 1000000
+        'Agent.MaxCost'                = 0.0
     }
     foreach ($key in $defaults.Keys) {
         $store.Points.Settings[$key] = New-EngineSetting -Name $key -Type $defaults[$key].GetType() -Default $defaults[$key] -Validator $null -Env '' -Extension '<engine>'
@@ -148,7 +151,7 @@ function New-EngineHostStore {
         $store.Points.Settings[$name].Validator = { param($v) $v -ge 0 }
     }
     $store.Points.Settings.InputTokenBudget.Validator = { param($v) $v -gt 0 }
-    $store.Points.Settings['Agent.InputTokenBudget'].Validator = { param($v) $v -ge 1 -and $v -le 10000000 }
+    $store.Points.Settings['Agent.InputTokenBudget'].Validator = { param($v) $v -ge 0 -and $v -le 10000000 }
     $store.Points.Settings['Agent.CompactTokens'].Validator = { param($v) $v -ge 0 -and $v -le 10000000 }
     $store.Points.Settings['Agent.RewindMaxBytes'].Validator = { param($v) $v -ge 0 -and $v -le 1073741824 }
     $store.Points.Settings['Agent.ExploreModel'].Validator = { param($v) $v -is [string] -and $v.Length -le 256 -and $v -cnotmatch '\s' }
@@ -179,6 +182,18 @@ function New-EngineHostStore {
     $store.Points.Settings['Agent.CheckInTokens'].Validator = { param($v) $v -ge 0 -and $v -le 100000000 }
     $store.Points.Settings['Agent.MaxRunSeconds'].Validator = { param($v) $v -ge 1 -and $v -le 86400 }
     $store.Points.Settings['Agent.MaxTotalTokens'].Validator = { param($v) $v -ge 1 -and $v -le 100000000 }
+    $store.Points.Settings['Agent.MaxCost'].Validator = { param($v) $v -ge 0 -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v) }
+    $store.Points.Settings['Extensions.Optional'].Validator = { param($v)
+        if ($v -isnot [string[]]) {
+            return 'Extensions.Optional must be a string list of extension names.'
+        }
+        foreach ($name in $v) {
+            if ($name -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}$') {
+                return "Invalid optional extension name '$name'."
+            }
+        }
+        $true
+    }
     $store.BaseSettings = $store.Points.Settings.Clone()
     if ($store.Parameters.ContainsKey('ContextPath')) {
         $store.Parameters.ContextPath = Resolve-EngineConfigContextPath -Store $store -Config $store.Parameters

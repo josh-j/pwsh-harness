@@ -15,7 +15,7 @@ function Set-RetrievalOrientation {
         return
     }
     try {
-        $capacity = [math]::Min(13800, [math]::Floor([math]::Min($Request.Config.'Agent.InputTokenBudget', $Request.Config.'Agent.MaxTotalTokens') / 2.0) - 256)
+        $capacity = [math]::Min(13800, [math]::Floor([math]::Min(($Request.PSObject.Properties['AgentInputTokenBudget'] ? $Request.AgentInputTokenBudget : $Request.Config.'Agent.InputTokenBudget'), $Request.Config.'Agent.MaxTotalTokens') / 2.0) - 256)
         if ($capacity -lt 512) {
             Set-RetrievalOrientationSkipped $Request 'input budget'
             return

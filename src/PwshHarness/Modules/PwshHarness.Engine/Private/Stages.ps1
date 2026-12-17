@@ -28,6 +28,19 @@ function Resolve-EngineContextStage {
             break
         }
     }
+    if ($Turn.Session.Context.PSObject.Properties['OmitImages'] -and $Turn.Session.Context.OmitImages) {
+        # After /image clear, images already in the conversation become placeholders in later requests.
+        $omitted = (Get-EngineImageState $Turn.Session).Omitted
+        foreach ($message in $history) {
+            foreach ($image in @($message.PSObject.Properties['Images'] ? $message.Images : @())) {
+                $null = $omitted.Add([string]$image.Sha256)
+            }
+        }
+        $Turn.Session.Context.OmitImages = $false
+    }
+    # A resumed run keeps its prompt's images; a new prompt attaches its /image and @path images.
+    $images = $Resume ? @(Get-EngineRecordImage ($Turn.Session.Transcript | Where-Object { $_.Role -ceq 'user' -and $_.Text -ceq $Turn.Prompt } | Select-Object -Last 1)) : @(Add-EngineTurnImage -State $Turn.Session -Mentions @($context.PSObject.Properties['MentionImages'] ? $context.MentionImages : @()))
+    $Turn | Add-Member NoteProperty Images $images -Force
     foreach ($message in $history) {
         # A replayed turn is one exchange: its tool batches and steering notes stay with their prompt.
         if ($message.Role -eq 'user' -and -not $message.PSObject.Properties['ReplayPart']) {
@@ -44,17 +57,22 @@ function Resolve-EngineContextStage {
     $time = $Turn.PSObject.Properties['TaskTime'] ? $Turn.TaskTime : [datetimeoffset]::Now.ToString('o')
     $Turn | Add-Member NoteProperty TaskTime $time -Force
     $task = (Get-EngineAgentState $Turn.Store $Turn.Session).Loop ? "<USER_REQUEST>`n$($Turn.Prompt)`n</USER_REQUEST>`n<ADDITIONAL_METADATA>`nThe current local time is: $time.$($Turn.PSObject.Properties['RunNotice'] ? "`n$($Turn.RunNotice)" : '')`n</ADDITIONAL_METADATA>" : $Turn.Prompt
-    $message = New-HarnessMessage user $task
+    $message = New-HarnessMessage -Role user -Content $task -Images $images
     $message | Add-Member NoteProperty BudgetGroup 'task'
     $messages.Add($message)
     if (-not $Resume) {
-        Add-EngineTranscript -State $Turn.Session -Role user -Text $Turn.Prompt
+        # The journal holds image references only; the bytes are stored once under their hash.
+        Add-EngineTranscript -State $Turn.Session -Role user -Text $Turn.Prompt -Metadata ($images.Count ? @{ Images = $images } : $null)
     }
-    Publish-EngineEvent -Store $Turn.Store -EventName TurnStarted -Payload @{
+    $started = @{
         Prompt    = $Turn.Prompt
         SessionId = $Turn.Session.SessionId
         Resumed   = [bool]$Resume
     }
+    if ($images.Count) {
+        $started.Images = $images
+    }
+    Publish-EngineEvent -Store $Turn.Store -EventName TurnStarted -Payload $started
     $Turn.BaseMessages = $messages.ToArray()
 }
 function Build-EngineRequestStage {
@@ -75,6 +93,9 @@ function Build-EngineRequestStage {
             if ($_.PSObject.Properties['NativeBatch']) {
                 $copy | Add-Member NoteProperty NativeBatch $_.NativeBatch
                 $copy.Content = Get-EngineNativeBatchText $_.NativeBatch
+            }
+            if ($_.PSObject.Properties['Images']) {
+                Copy-EngineRequestImage -State $Turn.Session -Source $_ -Copy $copy
             }
             $copy
         }) -Model $Turn.Config.Model -Config (Copy-EngineConfigValue $Turn.Config) -State $Turn.Session -Prompt $Turn.Prompt
@@ -157,7 +178,24 @@ function Send-EngineRequestStage {
             throw "Unknown provider '$provider'."
         }
         $serial = $Turn.Store.FaultSerials[$Turn.Store.Points.Providers[$provider].Extension]
-        $Turn.Response = Invoke-EngineLimitedProvider $Turn $Turn.Store.Points.Providers[$provider] -DeferProviderFault:$DeferProviderFault
+        $images = @($Turn.Request.Messages | ForEach-Object { $_.PSObject.Properties['Images'] ? $_.Images : @() }).Count
+        if ($images -and -not $Turn.Request.PSObject.Properties['EstimateWireTokens']) {
+            # Providers estimate unreported usage and rate waits from the wire body; base64 images count at a fixed estimate.
+            $estimate = ${function:Get-EngineWireTokenEstimate}; $store = $Turn.Store; $request = $Turn.Request
+            $Turn.Request | Add-Member NoteProperty EstimateWireTokens { param([string]$Text) & $estimate $store $request $Text -Uncalibrated }.GetNewClosure()
+        }
+        try {
+            $Turn.Response = Invoke-EngineLimitedProvider $Turn $Turn.Store.Points.Providers[$provider] -DeferProviderFault:$DeferProviderFault
+        }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($images -and [int]$cause.Data['ProviderStatusCode'] -in @(400, 413, 415, 422)) {
+                # A model or gateway that rejects images reports its own error; name the way out rather than dropping them.
+                $detail = $cause.Data['UserMessage'] ? [string]$cause.Data['UserMessage'] : ($cause.Message -split "`r?`n")[0]
+                $cause.Data['UserMessage'] = $detail.Substring(0, [Math]::Min(512, $detail.Length)) + " The request carried $images image(s); if this model or gateway does not accept images, use /image clear and send again."
+            }
+            throw
+        }
     }
     try {
         Assert-HarnessChatResponse $Turn.Response
@@ -437,7 +475,7 @@ function Set-EngineRepairMessage {
     }
     # Signed continuations must retain each original fragment even when repair uses minimal context.
     $native = @($Turn.Exchange | Where-Object { $_.PSObject.Properties['NativeBatch'] }).Count -gt 0
-    $prompt = New-HarnessMessage -Role user -Content $Turn.Prompt
+    $prompt = New-HarnessMessage -Role user -Content $Turn.Prompt -Images @($Turn.PSObject.Properties['Images'] ? $Turn.Images : @())
     if ($native) {
         $prompt | Add-Member NoteProperty BudgetGroup task
     }
@@ -448,7 +486,7 @@ function Set-EngineRepairMessage {
             (New-HarnessMessage user $Message)))
 }
 function New-EngineTurn {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OnToken', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OnToken', Justification = 'Captured by GetNewClosure() streaming callback on the returned turn.')]
     [CmdletBinding()]
     param($Store, [string]$Prompt, $State, [scriptblock]$OnToken, [Threading.CancellationToken]$CancellationToken, [scriptblock]$OnIdle)
     $Turn = [pscustomobject]@{
@@ -475,6 +513,7 @@ function New-EngineTurn {
         Continuations     = 0
         Callback          = $null
         OnIdle            = $OnIdle
+        Timing            = $null
     }
     $emitEvent = ${function:Publish-EngineEvent}
     $externalProvider = ${function:Test-EngineExternalExtension}
@@ -489,12 +528,12 @@ function New-EngineTurn {
         $null = & $emitEvent $Store ChunkReceived $chunk
         if ($OnToken) {
             # Streaming display time is the frontend's, not the provider's.
-            $previous = & $enter Frontend
+            $previous = & $enter $Turn.Timing Frontend
             try {
                 $null = & $OnToken $fragment $session
             }
             finally {
-                $null = & $enter $previous
+                $null = & $enter $Turn.Timing $previous
             }
         }
     }.GetNewClosure()
@@ -536,8 +575,13 @@ function Invoke-EngineTurnRunner {
                 break
             }
             $native = (Get-EngineResponseWireData -Response $Turn.Response).ProviderData -or @($Turn.Exchange | Where-Object { $_.PSObject.Properties['NativeBatch'] }).Count
-            $Turn.Exchange.Add((New-EngineAgentAssistantMessage -Response $Turn.Response -Text ($decision.Kind -ceq 'Continue' -or $native ? $Turn.ResponseText : $Turn.Response.Text)))
-            $Turn.Exchange.Add((New-HarnessMessage user $decision.Message))
+            $exchangeGroup = "history:turn$($Turn.Continuations + $Turn.Repairs)"
+            $assistantMessage = New-EngineAgentAssistantMessage -Response $Turn.Response -Text ($decision.Kind -ceq 'Continue' -or $native ? $Turn.ResponseText : $Turn.Response.Text)
+            $assistantMessage | Add-Member -MemberType NoteProperty -Name BudgetGroup -Value $exchangeGroup -Force
+            $followUpMessage = New-HarnessMessage -Role user -Content $decision.Message
+            $followUpMessage | Add-Member -MemberType NoteProperty -Name BudgetGroup -Value $exchangeGroup -Force
+            $Turn.Exchange.Add($assistantMessage)
+            $Turn.Exchange.Add($followUpMessage)
             $Turn.RequestKind = $decision.Kind
             if ($decision.Kind -eq 'Repair') {
                 Set-EngineRepairMessage $Turn $decision.Message

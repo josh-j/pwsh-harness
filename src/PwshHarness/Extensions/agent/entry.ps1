@@ -6,6 +6,7 @@ foreach ($block in Get-HarnessScriptBlock -Path $files.ForEach({ Join-Path $PSSc
     param($Harness)
     $script:Harness = $Harness
     Initialize-AgentPrompt
+    $Harness.Services.Add('agent.tool.canonical-name', ${function:Get-AgentCanonicalToolName})
     $Harness.Settings.Declare('RunTimeoutSeconds', [int], 60, { param($v) $v -gt 0 })
     # Workspace lessons: off, record (shown by /lessons) or prompt (also offered to new runs).
     $Harness.Settings.Declare('Lessons', [string], 'record', { param($v) $v -cin @('off', 'record', 'prompt') })
@@ -53,6 +54,9 @@ foreach ($block in Get-HarnessScriptBlock -Path $files.ForEach({ Join-Path $PSSc
                 $null = $script:PackLessonPrompts.Remove([string]$stopped.SessionId)
                 Save-AgentLesson ([string]$stopped.SessionId)
             }
+        })
+    $Harness.Events.Subscribe('SessionEnded', 'ReleaseRewind', { param($ended)
+            Remove-AgentRewindSession -SessionId ([string]$ended.SessionId)
         })
     $Harness.RequestMiddleware.Add('AgentPrompt', ${function:Add-AgentPrompt}, 50)
     $Harness.Commands.Add('lessons', ${function:Invoke-AgentLessonCommand}, 'Show what earlier agent runs learned about running this workspace''s commands; /lessons reset clears it.')

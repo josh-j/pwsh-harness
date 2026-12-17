@@ -1,6 +1,7 @@
 #Requires -Version 7.6
-. (Join-Path $PSScriptRoot 'OperationPlanning.ps1')
-. (Join-Path $PSScriptRoot 'OperationExecution.ps1')
+foreach ($block in Get-HarnessScriptBlock -Path @('OperationPlanning', 'OperationExecution').ForEach({ Join-Path $PSScriptRoot "$_.ps1" })) {
+    . $block
+}
 function Set-PowerShellOperation {
     [CmdletBinding()]
     param($State, $Operation)

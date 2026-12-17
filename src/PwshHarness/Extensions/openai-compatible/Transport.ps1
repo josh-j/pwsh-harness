@@ -1,7 +1,7 @@
-. (Join-Path $PSScriptRoot 'Usage.ps1')
 #Requires -Version 7.6
-foreach ($name in @('Request', 'ToolWire', 'ProviderErrors', 'Sse', 'HttpSupport')) {
-    . (Join-Path $PSScriptRoot ($name + '.ps1'))
+Import-Module (Join-Path $PSScriptRoot '../../Modules/PwshHarness.ProviderWire/PwshHarness.ProviderWire.psd1') -Scope Local
+foreach ($block in Get-ProviderWireScriptBlock) {
+    . $block
 }
 function Set-OpenAIStreamActivity {
     # Tells the frontend what a silent stream is producing (tool arguments or reasoning), at most four times a second.
@@ -50,7 +50,17 @@ function Invoke-OpenAIHttpProvider {
             $script:ReasoningTurns.Add($cacheKey, $reasoningCache)
         }
     }
-    $requireReasoning = $agent -and $model -match '(^|/)gemini-(?:3\.8-flash|4-argon)(?:$|-)'
+    $modelProfile = $Context.PSObject.Properties['Profile'] ? $Context.Profile : $null
+    $requireReasoning = $false
+    if ($agent -and $modelProfile) {
+        $matchesProfileModel = -not ($modelProfile.PSObject.Properties['Model'] -and $modelProfile.Model) -or ($model -imatch ('(^|/)' + [regex]::Escape([string]$modelProfile.Model) + '(?:$|-)'))
+        if ($modelProfile.PSObject.Properties['RequireReasoning']) {
+            $requireReasoning = [bool]$modelProfile.RequireReasoning -and $matchesProfileModel
+        }
+        elseif ($modelProfile.PSObject.Properties['Model'] -and $modelProfile.Model -and $modelProfile.ReasoningEffort) {
+            $requireReasoning = $matchesProfileModel -and $modelProfile.Presentation -ceq 'flash'
+        }
+    }
     $uri = Get-OpenAIGatewayUri $config.BaseUrl '/v1/chat/completions'
     $toolScope = $uri.AbsoluteUri + '|' + $model
     $reasoningScopes = $Context.State -and $Context.State.PSObject.Properties['ReasoningEffortUnsupportedScopes'] ? $Context.State.ReasoningEffortUnsupportedScopes : $null
@@ -59,12 +69,12 @@ function Invoke-OpenAIHttpProvider {
     $toolsDisabled = -not $config.UseToolsApi -or ($Context.State -and
         $Context.State.PSObject.Properties['ToolsApiUnsupportedFor'] -and
         $Context.State.ToolsApiUnsupportedFor -ceq $toolScope) -or ($toolScopes -and $toolScopes.Contains($toolScope))
-    $key = Get-OpenAIApiKey $config -SecureKey $(if (Get-Variable Credentials -Scope Script -ErrorAction Ignore) {
+    $key = Get-OpenAIRequestApiKey -Config $config -Uri $uri -SecureKey $(if (Get-Variable Credentials -Scope Script -ErrorAction Ignore) {
             $script:Credentials.Get($Context.State, $config)
         }) -SavedKeyReader { if (Get-Variable Credentials -Scope Script -ErrorAction Ignore) {
             $script:Credentials.GetSaved($Context.State, $config)
         } }
-    $redact = Get-HarnessSecretPattern $key
+    $redact = $key ? (Get-HarnessSecretPattern $key) : [string[]]@()
     $privatePatterns = @(Get-OpenAIPrivatePattern -Cache $reasoningCache)
     $client = Get-OpenAIHttpClient
     $linked = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken)
@@ -94,11 +104,13 @@ function Invoke-OpenAIHttpProvider {
                 # HTTP/2 over TLS when the gateway offers it; HTTP/1.1 otherwise (always for plain-HTTP local gateways).
                 $request.Version = [Net.HttpVersion]::Version20
                 $request.VersionPolicy = [Net.Http.HttpVersionPolicy]::RequestVersionOrLower
-                $authorization = $null
-                if (-not [Net.Http.Headers.AuthenticationHeaderValue]::TryParse("Bearer $key", [ref]$authorization)) {
-                    throw 'API key is not a valid HTTP Bearer credential.'
+                if (-not [string]::IsNullOrEmpty($key)) {
+                    $authorization = $null
+                    if (-not [Net.Http.Headers.AuthenticationHeaderValue]::TryParse("Bearer $key", [ref]$authorization)) {
+                        throw 'API key is not a valid HTTP Bearer credential.'
+                    }
+                    $request.Headers.Authorization = $authorization
                 }
-                $request.Headers.Authorization = $authorization
                 if ($Context.State -and $uri.Host -eq 'openrouter.ai' -and [string]$Context.State.SessionId -cmatch '^[0-9a-f]{32}$') {
                     # OpenRouter keeps a session on the upstream provider that holds its prompt cache.
                     $null = $request.Headers.TryAddWithoutValidation('x-session-id', [string]$Context.State.SessionId)

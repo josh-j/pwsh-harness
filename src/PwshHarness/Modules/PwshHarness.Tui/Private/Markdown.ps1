@@ -1,10 +1,42 @@
 #Requires -Version 7.6
 
+function New-TuiMarkdownSegment {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Text, [string]$Color = 'Default', [string]$Style = '', [string]$Background = '', [string]$Url = '')
+    if (-not $Style -and -not $Background -and -not $Url) {
+        return [pscustomobject]@{ Text = $Text; Color = $Color }
+    }
+    $props = [ordered]@{ Text = $Text; Color = $Color }
+    if ($Style) {
+        $props['Style'] = $Style
+    }
+    if ($Background) {
+        $props['Background'] = $Background
+    }
+    if ($Url) {
+        $props['Url'] = $Url
+    }
+    [pscustomobject]$props
+}
+
+function Merge-TuiMarkdownStyle {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Current, [string]$Add)
+    if (-not $Current -or $Current -ceq $Add) {
+        return $Add
+    }
+    if (($Current -ceq 'Bold' -and $Add -ceq 'Italic') -or ($Current -ceq 'Italic' -and $Add -ceq 'Bold')) {
+        return 'BoldItalic'
+    }
+    $Add
+}
+
 function Get-TuiMarkdownInlineSegment {
     [CmdletBinding()]
-    param([AllowEmptyString()][string]$Text, [string]$Color = 'Default', [int]$Depth = 0)
+    param([AllowEmptyString()][string]$Text, [string]$Color = 'Default', [int]$Depth = 0, [string]$Style = '', [string]$Url = '')
     # Only styles from our palette reach the terminal. Partial markup stays literal.
-    $pattern = '(?<escape>\\[\\`*_\[\]()!#>~])|(?<code>(?<!`)`+(?!`))(?<literal>[^\r\n]+?)\k<code>(?!`)|(?<link>!?\[(?<label>[^\]\r\n]+)\]\((?<url>[^\s()]+)\))|(?<strong>\*\*|__)(?<bold>[^\r\n]+?)\k<strong>|(?<!\w)(?<emphasis>\*|_)(?<italic>[^\r\n]+?)\k<emphasis>(?!\w)'
+    $urlPart = '(?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))+'
+    $pattern = '(?<escape>\\[\\`*_\[\]()!#>~])|(?<code>(?<!`)`+(?!`))(?<literal>[^\r\n]+?)\k<code>(?!`)|(?<image>!)\[(?<alt>[^\]\r\n]*)\]\((?<imgurl>' + $urlPart + ')\)|(?<link>\[(?<label>[^\]\r\n]+)\]\((?<url>' + $urlPart + ')\))|(?<autolink>(?<![\w/])https?://[^\s<>()\[\]"''`]+(?:\([^\s<>()\[\]"''`]*\)[^\s<>()\[\]"''`]*)*)|(?<strike>~~)(?<struck>[^\r\n]+?)\k<strike>|(?<bolditalic>\*\*\*|___)(?<both>[^\r\n]+?)\k<bolditalic>|(?<strong>\*\*|__)(?<bold>[^\r\n]+?)\k<strong>|(?<!\w)(?<emphasis>\*|_)(?<italic>[^\r\n]+?)\k<emphasis>(?!\w)'
     $offset = 0
     $inlineMatches = @()
     try {
@@ -15,61 +47,102 @@ function Get-TuiMarkdownInlineSegment {
         }
     }
     catch [Text.RegularExpressions.RegexMatchTimeoutException] {
-        [pscustomobject]@{ Text = $Text; Color = $Color }
+        New-TuiMarkdownSegment -Text $Text -Color $Color -Style $Style -Url $Url
         return
     }
     foreach ($match in $inlineMatches) {
         if ($match.Index -gt $offset) {
-            [pscustomobject]@{ Text = $Text.Substring($offset, $match.Index - $offset); Color = $Color }
+            New-TuiMarkdownSegment -Text ($Text.Substring($offset, $match.Index - $offset)) -Color $Color -Style $Style -Url $Url
         }
         if ($match.Groups['escape'].Success) {
-            [pscustomobject]@{ Text = $match.Value.Substring(1); Color = $Color }
+            New-TuiMarkdownSegment -Text ($match.Value.Substring(1)) -Color $Color -Style $Style -Url $Url
         }
         elseif ($match.Groups['code'].Success) {
-            [pscustomobject]@{ Text = $match.Groups['literal'].Value; Color = 'Green' }
+            New-TuiMarkdownSegment -Text $match.Groups['literal'].Value -Color 'Green' -Style $Style -Url $Url
+        }
+        elseif ($match.Groups['image'].Success) {
+            $alt = $match.Groups['alt'].Value
+            $imgUrl = $match.Groups['imgurl'].Value
+            if ($alt) {
+                New-TuiMarkdownSegment -Text '[image: ' -Color 'BrightBlack' -Style $Style
+                Get-TuiMarkdownInlineSegment -Text $alt -Color 'Cyan' -Depth ($Depth + 1) -Style $Style
+                New-TuiMarkdownSegment -Text ']' -Color 'BrightBlack' -Style $Style
+            }
+            else {
+                New-TuiMarkdownSegment -Text '[image]' -Color 'BrightBlack' -Style $Style
+            }
+            if ($imgUrl -cne $alt) {
+                New-TuiMarkdownSegment -Text (' (' + $imgUrl + ')') -Color 'BrightBlack' -Style $Style
+            }
         }
         elseif ($match.Groups['link'].Success) {
             $label = $match.Groups['label'].Value
-            $url = $match.Groups['url'].Value
-            Get-TuiMarkdownInlineSegment -Text $label -Color Cyan -Depth ($Depth + 1)
+            $linkUrl = $match.Groups['url'].Value
+            $safeUrl = (Test-TuiSafeLinkUrl -Url $linkUrl) ? $linkUrl : ''
+            Get-TuiMarkdownInlineSegment -Text $label -Color 'Cyan' -Depth ($Depth + 1) -Style $Style -Url $safeUrl
             # The agent links files by absolute file: URL. One labelled with its path or name (line suffixes and
             # anchors aside) shows the label alone; another names its file and line, not the whole path.
             $named = ($label.Replace('`', '') -replace '\\', '/' -replace ':\d+(?:-\d+)?(?::\d+)?$').TrimStart('/')
-            $target = [uri]::UnescapeDataString(($url -replace '#.*$')) -replace '\\', '/'
-            if ($url -match '\Afile:' -and $target -match '[^/]/*\z') {
+            $target = [uri]::UnescapeDataString(($linkUrl -replace '#.*$')) -replace '\\', '/'
+            if ($linkUrl -match '\Afile:' -and $target -match '[^/]/*\z') {
                 if (-not $named -or $target -notmatch ('/' + [regex]::Escape($named) + '\z')) {
-                    $line = [regex]::Match($url, '#L(\d+)')
-                    [pscustomobject]@{ Text = ' (' + $target.TrimEnd('/').Split('/')[-1] + ($line.Success ? ':' + $line.Groups[1].Value : '') + ')'; Color = 'BrightBlack' }
+                    $line = [regex]::Match($linkUrl, '#L(\d+)')
+                    New-TuiMarkdownSegment -Text (' (' + $target.TrimEnd('/').Split('/')[-1] + ($line.Success ? ':' + $line.Groups[1].Value : '') + ')') -Color 'BrightBlack' -Style $Style
                 }
             }
-            elseif ($url -cne $label) {
-                [pscustomobject]@{ Text = ' (' + $url + ')'; Color = 'BrightBlack' }
+            elseif ($linkUrl -cne $label) {
+                New-TuiMarkdownSegment -Text (' (' + $linkUrl + ')') -Color 'BrightBlack' -Style $Style
             }
         }
+        elseif ($match.Groups['autolink'].Success) {
+            $rawUrl = $match.Groups['autolink'].Value
+            $trailing = ''
+            if ($rawUrl -match '^(?<core>.+?)(?<punct>[.,;:!?]+)$') {
+                $rawUrl = $Matches.core
+                $trailing = $Matches.punct
+            }
+            $safeAuto = (Test-TuiSafeLinkUrl -Url $rawUrl) ? $rawUrl : ''
+            New-TuiMarkdownSegment -Text $rawUrl -Color 'Cyan' -Style 'Underline' -Url $safeAuto
+            if ($trailing) {
+                New-TuiMarkdownSegment -Text $trailing -Color $Color -Style $Style -Url $Url
+            }
+        }
+        elseif ($match.Groups['strike'].Success) {
+            Get-TuiMarkdownInlineSegment -Text $match.Groups['struck'].Value -Color $Color -Depth ($Depth + 1) -Style 'Strikethrough' -Url $Url
+        }
+        elseif ($match.Groups['bolditalic'].Success) {
+            Get-TuiMarkdownInlineSegment -Text $match.Groups['both'].Value -Color $Color -Depth ($Depth + 1) -Style 'BoldItalic' -Url $Url
+        }
         elseif ($match.Groups['strong'].Success) {
-            Get-TuiMarkdownInlineSegment -Text $match.Groups['bold'].Value -Color Magenta -Depth ($Depth + 1)
+            Get-TuiMarkdownInlineSegment -Text $match.Groups['bold'].Value -Color $Color -Depth ($Depth + 1) -Style (Merge-TuiMarkdownStyle -Current $Style -Add 'Bold') -Url $Url
         }
         else {
-            Get-TuiMarkdownInlineSegment -Text $match.Groups['italic'].Value -Color Magenta -Depth ($Depth + 1)
+            $italicColor = $Color -ceq 'Default' ? 'Magenta' : $Color
+            Get-TuiMarkdownInlineSegment -Text $match.Groups['italic'].Value -Color $italicColor -Depth ($Depth + 1) -Style (Merge-TuiMarkdownStyle -Current $Style -Add 'Italic') -Url $Url
         }
         $offset = $match.Index + $match.Length
     }
     if ($offset -lt $Text.Length -or -not $Text) {
-        [pscustomobject]@{ Text = $Text.Substring($offset); Color = $Color }
+        New-TuiMarkdownSegment -Text ($Text.Substring($offset)) -Color $Color -Style $Style -Url $Url
     }
 }
 
 function Split-TuiStyledRow {
     [CmdletBinding()]
     param([object[]]$Segments, [int]$Width, [string]$Prefix = '', [switch]$WordWrap)
-    $available = [Math]::Max(1, $Width - (Get-TuiTextWidth $Prefix))
+    $prefixWidth = Get-TuiTextWidth $Prefix
+    if ($prefixWidth -ge $Width -and $Prefix) {
+        $Prefix = Get-TuiSingleLine -Text $Prefix -Width ([Math]::Max(0, $Width - 1)) -Ascii $true
+        $prefixWidth = Get-TuiTextWidth $Prefix
+    }
+    $available = [Math]::Max(1, $Width - $prefixWidth)
     $parts = [Collections.Generic.List[object]]::new()
     $size = 0
     # Word wrapping breaks prose at spaces: a word that does not fit the rest of a row starts the next one,
     # spaces at a break are dropped, and a word wider than a row, or after only indentation, splits between glyphs.
     # Continuation rows hang under the text of an indented line or list item.
     $plain = $WordWrap ? (@($Segments.ForEach({ [string]$_.Text })) -join '') : ''
-    $hang = $WordWrap ? (Get-TuiTextWidth ([regex]::Match($plain, '\A *(?:(?:[-*+•]|\d{1,3}[.)]) +)?').Value)) : 0
+    $hang = $WordWrap ? (Get-TuiTextWidth ([regex]::Match($plain, '\A *(?:(?:[-*+•☑☐]|\d{1,3}[.)]|\[[ xX]\]) +)?').Value)) : 0
     if ($hang * 2 -gt $available) {
         $hang = 0
     }
@@ -78,6 +151,9 @@ function Split-TuiStyledRow {
     $inked = $false
     foreach ($segment in $Segments) {
         $text = [string]$segment.Text
+        $segStyle = $segment.PSObject.Properties['Style'] ? [string]$segment.Style : ''
+        $segBg = $segment.PSObject.Properties['Background'] ? [string]$segment.Background : ''
+        $segUrl = $segment.PSObject.Properties['Url'] ? [string]$segment.Url : ''
         $offset = 0
         while ($offset -lt $text.Length) {
             $position = $base + $offset
@@ -137,7 +213,7 @@ function Split-TuiStyledRow {
                 }
                 $size += $cells
             }
-            $parts.Add([pscustomobject]@{ Text = $part; Color = $segment.Color })
+            $parts.Add((New-TuiMarkdownSegment -Text $part -Color $segment.Color -Style $segStyle -Background $segBg -Url $segUrl))
             $inked = $inked -or $part.Trim()
             $offset += $part.Length
         }
@@ -161,11 +237,17 @@ function New-TuiStyledRow {
     }
     $merged = [Collections.Generic.List[object]]::new()
     foreach ($segment in $styled) {
-        if ($merged.Count -and $merged[-1].Color -ceq $segment.Color) {
+        $segStyle = $segment.PSObject.Properties['Style'] ? [string]$segment.Style : ''
+        $segBg = $segment.PSObject.Properties['Background'] ? [string]$segment.Background : ''
+        $segUrl = $segment.PSObject.Properties['Url'] ? [string]$segment.Url : ''
+        $lastStyle = $merged.Count -and $merged[-1].PSObject.Properties['Style'] ? [string]$merged[-1].Style : ''
+        $lastBg = $merged.Count -and $merged[-1].PSObject.Properties['Background'] ? [string]$merged[-1].Background : ''
+        $lastUrl = $merged.Count -and $merged[-1].PSObject.Properties['Url'] ? [string]$merged[-1].Url : ''
+        if ($merged.Count -and $merged[-1].Color -ceq $segment.Color -and $lastStyle -ceq $segStyle -and $lastBg -ceq $segBg -and [string]::Equals($lastUrl, $segUrl, [StringComparison]::Ordinal)) {
             $merged[-1].Text += $segment.Text
         }
         else {
-            $merged.Add([pscustomobject]@{ Text = $segment.Text; Color = $segment.Color })
+            $merged.Add((New-TuiMarkdownSegment -Text $segment.Text -Color $segment.Color -Style $segStyle -Background $segBg -Url $segUrl))
         }
     }
     [pscustomobject]@{ Text = ($styled.Text -join ''); Segments = $merged.ToArray() }
@@ -227,9 +309,181 @@ function Get-TuiMarkdownLineRow {
     $rows
 }
 
+function Split-TuiMarkdownTableCell {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Line)
+    $trimmed = $Line.Trim()
+    if ($trimmed.StartsWith('|', [StringComparison]::Ordinal)) {
+        $trimmed = $trimmed.Substring(1)
+    }
+    if ($trimmed.EndsWith('|', [StringComparison]::Ordinal) -and -not $trimmed.EndsWith('\|', [StringComparison]::Ordinal)) {
+        $trimmed = $trimmed.Substring(0, $trimmed.Length - 1)
+    }
+    $cells = [Collections.Generic.List[string]]::new()
+    $current = [Text.StringBuilder]::new()
+    $inCode = $false
+    for ($i = 0; $i -lt $trimmed.Length; $i++) {
+        $ch = $trimmed[$i]
+        if ($ch -eq '\' -and -not $inCode -and $i + 1 -lt $trimmed.Length -and $trimmed[$i + 1] -eq '|') {
+            $null = $current.Append('|')
+            $i++
+            continue
+        }
+        if ($ch -eq '`') {
+            $inCode = -not $inCode
+            $null = $current.Append($ch)
+            continue
+        }
+        if ($ch -eq '|' -and -not $inCode) {
+            $cells.Add($current.ToString().Trim())
+            $null = $current.Clear()
+            continue
+        }
+        $null = $current.Append($ch)
+    }
+    $cells.Add($current.ToString().Trim())
+    $cells.ToArray()
+}
+
+function Test-TuiMarkdownTableDelimiter {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Line)
+    $trimmed = $Line.Trim()
+    if ($trimmed -notmatch '^\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?$' -and
+        $trimmed -notmatch '^\|\s*:?-{1,}:?\s*\|$') {
+        return @()
+    }
+    $cells = @(Split-TuiMarkdownTableCell -Line $trimmed)
+    $aligns = [Collections.Generic.List[string]]::new()
+    foreach ($cell in $cells) {
+        if ($cell -notmatch '^:?-{1,}:?$') {
+            return @()
+        }
+        if ($cell.StartsWith(':', [StringComparison]::Ordinal) -and $cell.EndsWith(':', [StringComparison]::Ordinal)) {
+            $aligns.Add('Center')
+        }
+        elseif ($cell.EndsWith(':', [StringComparison]::Ordinal)) {
+            $aligns.Add('Right')
+        }
+        else {
+            $aligns.Add('Left')
+        }
+    }
+    $aligns.ToArray()
+}
+
+function Format-TuiMarkdownTableRow {
+    [CmdletBinding()]
+    param($Table, [int]$Width, [bool]$Ascii)
+    $cols = [Math]::Max($Table.Alignments.Count, $Table.Headers.Count)
+    foreach ($r in $Table.Rows) {
+        if (@($r).Count -gt $cols) {
+            $cols = @($r).Count
+        }
+    }
+    $cols = [Math]::Min(16, [Math]::Max(1, $cols))
+    $sep = (($cols - 1) * 3 + $cols -le $Width) ? ($Ascii ? ' | ' : ' │ ') : ($Ascii ? '|' : '│')
+    $cross = $sep.Length -eq 3 ? ($Ascii ? '-+-' : '─┼─') : ($Ascii ? '+' : '┼')
+    $hBar = $Ascii ? '-' : '─'
+    $allRawRows = [Collections.Generic.List[object]]::new()
+    $allRawRows.Add(@($Table.Headers))
+    foreach ($r in $Table.Rows) {
+        $allRawRows.Add(@($r))
+    }
+    $parsedRows = [Collections.Generic.List[object]]::new()
+    $colWidths = [int[]]::new($cols)
+    for ($c = 0; $c -lt $cols; $c++) {
+        $colWidths[$c] = 1
+    }
+    for ($rIdx = 0; $rIdx -lt $allRawRows.Count; $rIdx++) {
+        $rawCells = @($allRawRows[$rIdx])
+        $isHeader = $rIdx -eq 0
+        $rowEntries = [Collections.Generic.List[object]]::new()
+        for ($c = 0; $c -lt $cols; $c++) {
+            $cellText = $c -lt $rawCells.Count ? (ConvertTo-HarnessSafeText ([string]$rawCells[$c])) : ''
+            $segs = @(Get-TuiMarkdownInlineSegment -Text $cellText -Color ($isHeader ? 'Cyan' : 'Default') -Style ($isHeader ? 'Bold' : ''))
+            $plain = ($segs | ForEach-Object { [string]$_.Text }) -join ''
+            $w = Get-TuiTextWidth $plain
+            if ($w -gt $colWidths[$c]) {
+                $colWidths[$c] = $w
+            }
+            $rowEntries.Add([pscustomobject]@{ Plain = $plain; Width = $w; Segments = $segs })
+        }
+        $parsedRows.Add($rowEntries.ToArray())
+    }
+    $avail = [Math]::Max($cols, $Width - ($cols - 1) * $sep.Length)
+    $total = 0
+    for ($c = 0; $c -lt $cols; $c++) {
+        $total += $colWidths[$c]
+    }
+    while ($total -gt $avail) {
+        $maxIdx = 0
+        for ($c = 1; $c -lt $cols; $c++) {
+            if ($colWidths[$c] -gt $colWidths[$maxIdx]) {
+                $maxIdx = $c
+            }
+        }
+        if ($colWidths[$maxIdx] -le 1) {
+            break
+        }
+        $colWidths[$maxIdx]--
+        $total--
+    }
+    for ($rIdx = 0; $rIdx -lt $parsedRows.Count; $rIdx++) {
+        $isHeader = $rIdx -eq 0
+        $entries = $parsedRows[$rIdx]
+        $rowSegs = [Collections.Generic.List[object]]::new()
+        for ($c = 0; $c -lt $cols; $c++) {
+            if ($c -gt 0) {
+                $rowSegs.Add((New-TuiMarkdownSegment -Text $sep -Color 'BrightBlack'))
+            }
+            $targetW = $colWidths[$c]
+            $entry = $entries[$c]
+            $align = $c -lt $Table.Alignments.Count ? $Table.Alignments[$c] : 'Left'
+            if ($entry.Width -le $targetW) {
+                $pad = $targetW - $entry.Width
+                $leftPad = switch ($align) {
+                    'Right' {
+                        $pad
+                    }
+                    'Center' {
+                        [int][Math]::Floor($pad / 2)
+                    }
+                    default {
+                        0
+                    }
+                }
+                $rightPad = $pad - $leftPad
+                if ($leftPad -gt 0) {
+                    $rowSegs.Add((New-TuiMarkdownSegment -Text (' ' * $leftPad) -Color 'Default'))
+                }
+                foreach ($seg in $entry.Segments) {
+                    $rowSegs.Add($seg)
+                }
+                if ($rightPad -gt 0) {
+                    $rowSegs.Add((New-TuiMarkdownSegment -Text (' ' * $rightPad) -Color 'Default'))
+                }
+            }
+            else {
+                $fitted = Get-TuiSingleLine -Text $entry.Plain -Width $targetW -Ascii $Ascii
+                $fittedW = Get-TuiTextWidth $fitted
+                $slack = [Math]::Max(0, $targetW - $fittedW)
+                $rowSegs.Add((New-TuiMarkdownSegment -Text ($fitted + (' ' * $slack)) -Color ($isHeader ? 'Cyan' : 'Default') -Style ($isHeader ? 'Bold' : '')))
+            }
+        }
+        New-TuiStyledRow -Segments $rowSegs.ToArray()
+        if ($isHeader) {
+            $dividerParts = @(for ($c = 0; $c -lt $cols; $c++) {
+                    $hBar * $colWidths[$c]
+                })
+            New-TuiFrameRow ($dividerParts -join $cross) -Color BrightBlack
+        }
+    }
+}
+
 function Get-TuiMarkdownLogicalLine {
     [CmdletBinding()]
-    param([AllowEmptyString()][string]$Text, [bool]$Ascii, [object[]]$CodeBlocks, $Highlighters, [bool]$Tokenize)
+    param([AllowEmptyString()][string]$Text, [bool]$Ascii, [object[]]$CodeBlocks, $Highlighters, [bool]$Tokenize, [bool]$CodeGutter = $true)
     $lines = [regex]::Split($Text, '\r\n|\n|\r')
     # Share extraction boundaries, including PowerShell here-strings containing fences.
     $fences = @(Get-TuiDisplayFence $Text $Highlighters)
@@ -250,8 +504,11 @@ function Get-TuiMarkdownLogicalLine {
                 $blockIndex++
                 $heading = "--- $language #$blockIndex ---"
             }
-            [pscustomobject]@{ Text = $heading; Prefix = ''; Color = 'Cyan'; Literal = $true; Rule = $false; Code = $false; Language = ''; Segments = @() }
-            $prefix = if ($Ascii) {
+            [pscustomobject]@{ Text = $heading; Prefix = ''; Color = 'Cyan'; Literal = $true; Rule = $false; Code = $false; Table = $false; Language = ''; Segments = @() }
+            $prefix = if (-not $CodeGutter) {
+                ''
+            }
+            elseif ($Ascii) {
                 '| '
             }
             else {
@@ -264,7 +521,7 @@ function Get-TuiMarkdownLogicalLine {
                             [pscustomobject]@{ Text = $segment.Text; Color = $segment.Color }
                         }
                     })
-                [pscustomobject]@{ Text = $safe; Prefix = $prefix; Color = 'Default'; Literal = $false; Rule = $false; Code = $true; Language = $language; Segments = $segments }
+                [pscustomobject]@{ Text = $safe; Prefix = $prefix; Color = 'Default'; Literal = $false; Rule = $false; Code = $true; Table = $false; Language = $language; Segments = $segments }
             }
             $index = $fence.EndLine - 1
             continue
@@ -273,8 +530,42 @@ function Get-TuiMarkdownLogicalLine {
         $color = 'Default'
         $prefix = ''
         $rule = $false
+        $quoteDepth = 0
+        $quoteBar = $Ascii ? '| ' : '│ '
+        while ($quoteDepth -lt 8 -and $line -match '^ {0,3}>\s?(?<quote>.*)$') {
+            $line = $Matches.quote
+            $prefix += $quoteBar
+            $quoteDepth++
+        }
+        if ($quoteDepth -eq 0 -and $index + 1 -lt $lines.Count -and $lines[$index].Contains('|')) {
+            $aligns = @(Test-TuiMarkdownTableDelimiter -Line $lines[$index + 1])
+            if ($aligns.Count -gt 0) {
+                $headers = @(Split-TuiMarkdownTableCell -Line $lines[$index])
+                $bodyRows = [Collections.Generic.List[object]]::new()
+                $rowIndex = $index + 2
+                while ($rowIndex -lt $lines.Count -and $lines[$rowIndex].Trim() -and $lines[$rowIndex].Contains('|') -and
+                    $lines[$rowIndex] -notmatch '^ {0,3}(?:`{3,}|~{3,})' -and
+                    -not ($fenceIndex -lt $fences.Count -and $rowIndex + 1 -eq $fences[$fenceIndex].StartLine)) {
+                    $bodyRows.Add(@(Split-TuiMarkdownTableCell -Line $lines[$rowIndex]))
+                    $rowIndex++
+                }
+                [pscustomobject]@{
+                    Text = ''; Prefix = ''; Color = 'Default'; Literal = $false; Rule = $false; Code = $false
+                    Table = $true; Headers = $headers; Alignments = $aligns; Rows = $bodyRows.ToArray()
+                    Language = ''; Segments = @()
+                }
+                $index = $rowIndex - 1
+                continue
+            }
+        }
         $heading = [regex]::Match($line, '^ {0,3}#{1,6}\s+(?<text>.*?)(?:\s+#+)?\s*$')
-        if ($line.Trim() -and $index + 1 -lt $lines.Count -and $lines[$index + 1] -match '^ {0,3}(?:=+|-+)\s*$') {
+        $isRule = $line -match '^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$'
+        $isList = $line -match '^\s*(?:[-+*]|\d{1,9}[.)])\s+'
+        $isTable = $line -match '^\s*\|'
+        $isIndented = $line -match '^ {4,}'
+        $canBeSetext = $quoteDepth -eq 0 -and $line.Trim() -and -not $heading.Success -and -not $isRule -and -not $isList -and -not $isTable -and -not $isIndented
+        $taskSegments = $null
+        if ($canBeSetext -and $index + 1 -lt $lines.Count -and $lines[$index + 1] -match '^ {0,3}(?:=+|-+)\s*$') {
             $index++
             $color = 'BrightCyan'
         }
@@ -282,7 +573,7 @@ function Get-TuiMarkdownLogicalLine {
             $line = $heading.Groups['text'].Value
             $color = 'BrightCyan'
         }
-        elseif ($line -match '^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$') {
+        elseif ($isRule) {
             $rule = $true
             $line = $(if ($Ascii) {
                     '-'
@@ -292,14 +583,20 @@ function Get-TuiMarkdownLogicalLine {
                 }) * 24
             $color = 'BrightBlack'
         }
-        elseif ($line -match '^\s*>\s?(?<quote>.*)$') {
-            $line = $Matches.quote
-            $prefix = if ($Ascii) {
-                '| '
-            }
-            else {
-                '│ '
-            }
+        elseif ($line -match '^(?<indent>\s*)[-+*]\s+\[(?<check>[ xX])\]\s+(?<item>.*)$') {
+            $checked = $Matches.check -ne ' '
+            $indent = $Matches.indent
+            $itemText = $Matches.item
+            $box = $Ascii ? ($checked ? '[x] ' : '[ ] ') : ($checked ? '☑ ' : '☐ ')
+            $boxColor = $checked ? 'Green' : 'BrightBlack'
+            $line = $indent + $box + $itemText
+            $taskSegments = @(
+                if ($indent) {
+                    New-TuiMarkdownSegment -Text $indent -Color 'Default'
+                }
+                New-TuiMarkdownSegment -Text $box -Color $boxColor
+                Get-TuiMarkdownInlineSegment -Text $itemText -Color $color
+            )
         }
         elseif ($line -match '^(?<indent>\s*)[-+*]\s+(?<item>.*)$') {
             $line = $Matches.indent + $(if ($Ascii) {
@@ -309,25 +606,28 @@ function Get-TuiMarkdownLogicalLine {
                     '• '
                 }) + $Matches.item
         }
-        $segments = @(if ($Tokenize) {
+        $segments = @(if ($null -ne $taskSegments) {
+                $taskSegments
+            }
+            elseif ($Tokenize) {
                 Get-TuiMarkdownInlineSegment $line $color
             })
-        [pscustomobject]@{ Text = $line; Prefix = $prefix; Color = $color; Literal = $false; Rule = $rule; Code = $false; Language = ''; Segments = $segments }
+        [pscustomobject]@{ Text = $line; Prefix = $prefix; Color = $color; Literal = $false; Rule = $rule; Code = $false; Table = $false; HasTaskSegments = ($null -ne $taskSegments); Language = ''; Segments = $segments }
     }
 }
 
 function Get-TuiMarkdownRow {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Text, [int]$Width, [bool]$Ascii = $false, [object[]]$CodeBlocks = @(),
-        [hashtable]$LineCache, [hashtable]$NextLineCache, $Highlighters)
+        [hashtable]$LineCache, [hashtable]$NextLineCache, $Highlighters, [bool]$CodeGutter = $true)
     $tokenize = $null -eq $LineCache -and $null -eq $NextLineCache
     $cache = ($tokenize -and $Highlighters -and -not $Highlighters.Faults.Count -and $Highlighters.ContainsKey('Logical') -and -not $CodeBlocks.Count) ? $Highlighters.Logical : $null
-    $key = "$Ascii|$Text"
+    $key = "$Ascii|$CodeGutter|$Text"
     $lines = if ($cache -and $cache.Entries.ContainsKey($key)) {
         $cache.Entries[$key]
     }
     else {
-        $parsed = @(Get-TuiMarkdownLogicalLine -Text $Text -Ascii $Ascii -CodeBlocks $CodeBlocks -Highlighters $Highlighters -Tokenize $tokenize)
+        $parsed = @(Get-TuiMarkdownLogicalLine -Text $Text -Ascii $Ascii -CodeBlocks $CodeBlocks -Highlighters $Highlighters -Tokenize $tokenize -CodeGutter $CodeGutter)
         $segments = 0
         foreach ($line in $parsed) {
             $segments += $line.Segments.Count + 1
@@ -340,12 +640,18 @@ function Get-TuiMarkdownRow {
         $parsed
     }
     foreach ($line in $lines) {
+        if ($line.PSObject.Properties['Table'] -and $line.Table) {
+            Format-TuiMarkdownTableRow -Table $line -Width $Width -Ascii $Ascii
+            continue
+        }
+        $ruleWidth = $line.Rule ? [Math]::Min(24, [Math]::Max(1, $Width - (Get-TuiTextWidth $line.Prefix))) : 0
         if (-not $tokenize) {
-            $textLine = $line.Rule ? $line.Text.Substring(0, [Math]::Min(24, $Width)) : $line.Text
-            Get-TuiMarkdownLineRow -Text $textLine -Width $Width -Prefix $line.Prefix -Color $line.Color -Code $line.Code -Language $line.Language -Literal $line.Literal -LineCache $LineCache -NextLineCache $NextLineCache -Highlighters $Highlighters
+            $textLine = $line.Rule ? $line.Text.Substring(0, $ruleWidth) : $line.Text
+            $preSegs = ($line.PSObject.Properties['HasTaskSegments'] -and $line.HasTaskSegments) ? $line.Segments : $null
+            Get-TuiMarkdownLineRow -Text $textLine -Width $Width -Prefix $line.Prefix -Color $line.Color -Code $line.Code -Language $line.Language -Literal $line.Literal -LineCache $LineCache -NextLineCache $NextLineCache -Highlighters $Highlighters -Segments $preSegs
         }
         else {
-            $textLine = $line.Rule ? $line.Text.Substring(0, [Math]::Min(24, $Width)) : $line.Text
+            $textLine = $line.Rule ? $line.Text.Substring(0, $ruleWidth) : $line.Text
             $segments = $line.Rule ? @([pscustomobject]@{ Text = $textLine; Color = $line.Color }) : $line.Segments
             # Share wraps within this render only; never mutate a published frame/cache.
             $wrapped = ($Highlighters -and $Highlighters.ContainsKey('Wrapped')) ? $Highlighters.Wrapped : $null
@@ -356,8 +662,9 @@ function Get-TuiMarkdownRow {
 
 function Get-TuiOpenFenceAppend {
     [CmdletBinding()]
-    param([string]$Text, [int]$Width, [bool]$Ascii, $Cache, $Highlighters)
+    param([string]$Text, [int]$Width, [bool]$Ascii, $Cache, $Highlighters, [bool]$CodeGutter = $true)
     if (-not $Cache -or $Cache.Width -ne $Width -or $Cache.Ascii -ne $Ascii -or
+        (Get-TuiDisplayValue -Value $Cache -Name CodeGutter -Default $true) -ne $CodeGutter -or
         -not (Test-TuiRecordProperty $Cache 'OpenFence') -or -not $Cache.OpenFence) {
         return
     }
@@ -378,7 +685,7 @@ function Get-TuiOpenFenceAppend {
         $commit--
     }
     $offset = $lines[$commit].Index
-    $prefix = $Ascii ? '| ' : '│ '
+    $prefix = $CodeGutter ? ($Ascii ? '| ' : '│ ') : ''
     $render = {
         param($source)
         $code = $source.TrimEnd("`r", "`n")
@@ -404,7 +711,7 @@ function Get-TuiOpenFenceAppend {
     $rows = [Collections.Generic.List[object]]::new()
     $rows.AddRange($stable.ToArray()); $rows.AddRange([object[]]$tail)
     $next = [pscustomobject]@{
-        Width = $Width; Ascii = $Ascii; Prefix = $Cache.Prefix; Rows = $Cache.Rows; Lines = $Cache.Lines
+        Width = $Width; Ascii = $Ascii; CodeGutter = $CodeGutter; Prefix = $Cache.Prefix; Rows = $Cache.Rows; Lines = $Cache.Lines
         OpenFence = if ($stable.Count -le 32768 -and $Text.Length -le 2000000) {
             [pscustomobject]@{ Text = $Text; Offset = $open.Offset + $offset; Rows = $stable.ToArray()
                 Language = $open.Language; Character = $open.Character; Length = $open.Length; Indent = $open.Indent
@@ -420,8 +727,8 @@ function Get-TuiOpenFenceAppend {
 function Get-TuiStreamingMarkdown {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseLiteralInitializerForHashtable', '', Justification = 'Rendered text keys require ordinal case-sensitive equality, unlike literal PowerShell hashtables.')]
     [CmdletBinding()]
-    param([AllowEmptyString()][string]$Text, [int]$Width, [bool]$Ascii, $Cache, $Highlighters)
-    $append = Get-TuiOpenFenceAppend -Text $Text -Width $Width -Ascii $Ascii -Cache $Cache -Highlighters $Highlighters
+    param([AllowEmptyString()][string]$Text, [int]$Width, [bool]$Ascii, $Cache, $Highlighters, [bool]$CodeGutter = $true)
+    $append = Get-TuiOpenFenceAppend -Text $Text -Width $Width -Ascii $Ascii -CodeGutter $CodeGutter -Cache $Cache -Highlighters $Highlighters
     if ($append) {
         return $append
     }
@@ -430,6 +737,7 @@ function Get-TuiStreamingMarkdown {
     $lineCache = $null
     $nextLines = [hashtable]::new([StringComparer]::Ordinal)
     if ($Cache -and $Cache.Width -eq $Width -and $Cache.Ascii -eq $Ascii -and
+        (Get-TuiDisplayValue -Value $Cache -Name CodeGutter -Default $true) -eq $CodeGutter -and
         $Text.StartsWith($Cache.Prefix, [StringComparison]::Ordinal)) {
         $prefixLength = $Cache.Prefix.Length
         $stableRows.AddRange([object[]]$Cache.Rows)
@@ -437,10 +745,16 @@ function Get-TuiStreamingMarkdown {
     }
     $suffix = $Text.Substring($prefixLength)
     $lines = [regex]::Matches($suffix, '[^\r\n]*(?:\r\n|\n|\r|$)')
-    # Keep the last two source lines mutable: setext lookahead, partial fences and CRLF
+    # Keep the last two source lines mutable: setext lookahead, partial fences, tables and CRLF
     # can change their interpretation when the next chunk arrives.
     $commitLine = [Math]::Max(0, $lines.Count - 2)
     if ($commitLine -gt 0 -and $lines[$commitLine].Value.TrimEnd("`r", "`n") -match '^ {0,3}(?:=+|-+)\s*$') {
+        $commitLine--
+    }
+    while ($commitLine -gt 0 -and ($lines[$commitLine].Value.Contains('|') -or $lines[$commitLine - 1].Value.Contains('|'))) {
+        if (-not $lines[$commitLine - 1].Value.Trim()) {
+            break
+        }
         $commitLine--
     }
     $commitOffset = $lines[$commitLine].Index
@@ -458,7 +772,7 @@ function Get-TuiStreamingMarkdown {
         }
     }
     if ($commitOffset -gt 0) {
-        $committed = @(Get-TuiMarkdownRow -Text $suffix.Substring(0, $commitOffset) -Width $Width -Ascii $Ascii -CodeBlocks @() -LineCache $lineCache -NextLineCache $null -Highlighters $Highlighters)
+        $committed = @(Get-TuiMarkdownRow -Text $suffix.Substring(0, $commitOffset) -Width $Width -Ascii $Ascii -CodeGutter $CodeGutter -CodeBlocks @() -LineCache $lineCache -NextLineCache $null -Highlighters $Highlighters)
         # Splitting at a line boundary creates an artificial trailing empty row.
         # The suffix renderer owns that line; real blank lines remain in the prefix.
         if ($committed.Count -and $committed[-1].Text -eq '') {
@@ -469,7 +783,7 @@ function Get-TuiStreamingMarkdown {
         }
         $prefixLength += $commitOffset
     }
-    $tail = @(Get-TuiMarkdownRow -Text $Text.Substring($prefixLength) -Width $Width -Ascii $Ascii -CodeBlocks @() -LineCache $lineCache -NextLineCache $nextLines -Highlighters $Highlighters)
+    $tail = @(Get-TuiMarkdownRow -Text $Text.Substring($prefixLength) -Width $Width -Ascii $Ascii -CodeGutter $CodeGutter -CodeBlocks @() -LineCache $lineCache -NextLineCache $nextLines -Highlighters $Highlighters)
     $rows = [Collections.Generic.List[object]]::new()
     $rows.AddRange($stableRows.ToArray())
     $rows.AddRange([object[]]$tail)
@@ -491,10 +805,10 @@ function Get-TuiStreamingMarkdown {
                 Indent = [regex]::Match($opening.Value, '^ *').Length
             }
             # Prime the same append path once; later frames inspect only the new tail.
-            $seed = [pscustomobject]@{ Width = $Width; Ascii = $Ascii; Prefix = $Text.Substring(0, $prefixLength)
+            $seed = [pscustomobject]@{ Width = $Width; Ascii = $Ascii; CodeGutter = $CodeGutter; Prefix = $Text.Substring(0, $prefixLength)
                 Rows = $stableRows.ToArray(); Lines = $nextLines; OpenFence = $openFence
             }
-            $primed = Get-TuiOpenFenceAppend -Text $Text -Width $Width -Ascii $Ascii -Cache $seed -Highlighters $Highlighters
+            $primed = Get-TuiOpenFenceAppend -Text $Text -Width $Width -Ascii $Ascii -CodeGutter $CodeGutter -Cache $seed -Highlighters $Highlighters
             if ($primed) {
                 return $primed
             }
@@ -503,7 +817,7 @@ function Get-TuiStreamingMarkdown {
     [pscustomobject]@{
         Rows         = $rows.ToArray()
         Cache        = if ($stableRows.Count -le 32768 -and $prefixLength -le 2000000) {
-            [pscustomobject]@{ Width = $Width; Ascii = $Ascii; Prefix = $Text.Substring(0, $prefixLength); Rows = $stableRows.ToArray(); Lines = $nextLines }
+            [pscustomobject]@{ Width = $Width; Ascii = $Ascii; CodeGutter = $CodeGutter; Prefix = $Text.Substring(0, $prefixLength); Rows = $stableRows.ToArray(); Lines = $nextLines }
         }
         else {
             $null

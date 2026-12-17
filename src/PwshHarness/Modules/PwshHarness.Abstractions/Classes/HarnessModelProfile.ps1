@@ -23,6 +23,7 @@ class HarnessModelProfile : HarnessRecord {
     [int]$AgentCompactTokens
     # Names an agent tool presentation registered by an extension; empty selects the generic tools.
     [ValidatePattern('\A([a-z][a-z0-9-]{0,63})?\z', Options = 'None', ErrorMessage = 'Invalid profile presentation.')][string]$Presentation
+    [bool]$RequireReasoning
 
     HarnessModelProfile() {
         $this.Name = ''
@@ -35,6 +36,7 @@ class HarnessModelProfile : HarnessRecord {
         $this.FenceLanguages = @()
         $this.PromptAddendum = ''
         $this.Presentation = ''
+        $this.RequireReasoning = $false
     }
 
     # Cross-field rules that single-property validation cannot express.

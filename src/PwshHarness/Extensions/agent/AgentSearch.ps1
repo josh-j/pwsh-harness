@@ -51,7 +51,7 @@ function Invoke-AgentCodeSearch {
     $key = $Context.PSObject.Properties['AgentLease'] ? $Context.AgentLease : $state
     $budget = $null
     if (-not $script:PackSearchBudgets.TryGetValue($key, [ref]$budget)) {
-        $budget = @{ Limit = [decimal]$config.'Agent.SearchEmbeddingMaxCost'; Price = [decimal]$config.EmbeddingInputPricePerMillion; EstimatedCost = [decimal]0; Requests = 0 }
+        $budget = @{ Limit = ConvertTo-HarnessDecimal $config.'Agent.SearchEmbeddingMaxCost'; Price = ConvertTo-HarnessDecimal $config.EmbeddingInputPricePerMillion; EstimatedCost = [decimal]0; Requests = 0 }
         $script:PackSearchBudgets.Add($key, $budget)
     }
     # One full policy check of the root (bare repositories, unverifiable Git markers) covers the -Inventory checks of listed paths.

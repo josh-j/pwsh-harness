@@ -8,6 +8,9 @@ $script:NoFollowOpen = $IsWindows ? $null : ([Microsoft.Win32.SafeHandles.SafeFi
             $p[3].ParameterType -eq [bool] -and $p[4].ParameterType -eq [bool].MakeByRefType() -and ($p[1].ParameterType.GetEnumNames() -contains 'O_NOFOLLOW')
         } | Select-Object -First 1)
 $script:NoFollowFlags = $script:NoFollowOpen ? [Enum]::Parse($script:NoFollowOpen.GetParameters()[1].ParameterType, 'O_RDONLY,O_CLOEXEC,O_NOFOLLOW') : $null
+if (-not $IsWindows -and (-not $script:NoFollowOpen -or -not $script:NoFollowFlags)) {
+    Write-Warning 'Unix O_NOFOLLOW SafeFileHandle.Open binding is unavailable on this runtime; no-follow file reads will fail closed.'
+}
 . (Join-Path $PSScriptRoot '../Public/ConvertTo-HarnessSlashPath.ps1')
 . (Join-Path $PSScriptRoot '../Public/Get-HarnessPathComparison.ps1')
 . (Join-Path $PSScriptRoot '../Public/Get-HarnessPathSnapshot.ps1')

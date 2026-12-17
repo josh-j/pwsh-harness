@@ -33,6 +33,13 @@ function Get-AgentRewindRecord {
     }
     $record
 }
+function Remove-AgentRewindSession {
+    [CmdletBinding()]
+    param([string]$SessionId)
+    if ($SessionId) {
+        $null = $script:PackRewind.Remove($SessionId)
+    }
+}
 function Write-AgentRewindFile {
     # Only the journal is flushed to disk; a blob is checked against its hash on every read.
     [CmdletBinding()]
@@ -433,6 +440,10 @@ function Invoke-AgentUndoChange {
         }
     }
     Save-AgentRewindJournal $Tool.State $record
+    # The model's history still shows those runs' edits and claims; this host note appended after it says they were reverted.
+    $paths = @(@($Tool.Data.restored) + @($Tool.Data.deleted) | ForEach-Object { ConvertTo-HarnessSafeText ([string]$_) } | Select-Object -First 20)
+    $runs = @($Tool.Checkpoints | ForEach-Object { ConvertTo-HarnessSafeText ([string]$_.RunId) }) -join ', '
+    $script:Harness.AddTranscript($Tool.State, 'history-note', "The user undid the file changes of agent run $runs; these files were restored to their content before it: $($paths -join ', '). Earlier tool results and statements about them no longer hold.", $null)
     $data
 }
 function Format-AgentUndoList {

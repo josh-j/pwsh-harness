@@ -37,7 +37,8 @@ function Invoke-GeminiProvider {
             $attemptCancellation = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($token)
             $attemptToken = $attemptCancellation.Token
             $state = New-GeminiResponseState
-            $observation = @{ OutputBytes = 0L; OutputChunks = 0; Usage = $null; GenerationIds = @() }
+            # The engine settles each attempt against its reservation, and estimates usage only for answered attempts.
+            $observation = @{ OutputBytes = 0L; OutputChunks = 0; Usage = $null; GenerationIds = @(); ReservedTokens = ($Context.PSObject.Properties['LastReservation'] ? $Context.LastReservation : 0) }
             try {
                 $wire = New-GeminiRequestBody -Context $Context -Cache $cache
                 if ((Protect-HarnessText $wire $redact) -cne $wire) {
@@ -65,6 +66,7 @@ function Invoke-GeminiProvider {
                     $progress.Clock.Restart(); $progress.Last = 0.0; $progress.First = $true
                 }
                 $response = Wait-OpenAITask -Task ((Get-OpenAIHttpClient -NoRedirect).SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $attemptToken)) -CancellationToken $attemptToken -Context $Context -Progress $progress
+                $observation.HttpStatusCode = [int]$response.StatusCode
                 if (-not $response.IsSuccessStatusCode) {
                     $body = Read-OpenAIErrorBody -Response $response -Context $Context -CancellationToken $attemptToken -Redact $errorRedact -Progress $progress
                     $message = Protect-HarnessText (Protect-OpenAIPrivateText -Text $body -PrivatePatterns $privatePatterns) $errorRedact

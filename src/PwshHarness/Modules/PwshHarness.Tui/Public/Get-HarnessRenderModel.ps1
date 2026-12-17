@@ -56,13 +56,16 @@ function Get-HarnessRenderModel {
         $streamingCache = $null
     }
     $layout = $preparedMatches ? $prepared : $cache
+    $codeGutter = [bool](Get-TuiDisplayValue -Value $State.StatusBar -Name CodeGutter -Default $true)
     $reuseTranscript = $null -ne $layout.Transcript -and $layout.Width -eq $Width -and $layout.Ascii -eq $State.StatusBar.Ascii -and
+    (Get-TuiDisplayValue -Value $layout -Name CodeGutter -Default $true) -eq $codeGutter -and
     $layout.Expanded -eq $State.Panels.ExpandTools -and $layout.PreviewLines -eq $State.StatusBar.ToolPreviewLines -and
     [string]::Equals($layout.LayoutKey, $layoutKey, [StringComparison]::Ordinal) -and $layout.Busy -eq $State.SessionView.Busy -and $layout.Sources.Count -eq $records.Count
     if ($reuseTranscript) {
         for ($i = 0; $i -lt $records.Count; $i++) {
             if (-not [string]::Equals($layout.Sources[$i].Role, $records[$i].Role, [StringComparison]::Ordinal) -or
                 -not [string]::Equals($layout.Sources[$i].Text, $records[$i].Text, [StringComparison]::Ordinal) -or
+                (Get-TuiDisplayValue -Value $layout.Sources[$i] -Name Diff -Default $false) -ne (Get-TuiRenderRecordDiff $records[$i]) -or
                 ($records[$i].Role -eq 'run' -and (Get-TuiDisplayValue -Value $layout.Sources[$i] -Name ExitCode -Default 0) -ne (Get-TuiRenderRecordExitCode $records[$i]))) {
                 $reuseTranscript = $false
                 break
@@ -89,12 +92,14 @@ function Get-HarnessRenderModel {
         $inlineCodeIndex = -1
         if ($cacheStart -eq 0 -and $records.Count -le 2048 -and $cache.Start -eq 0 -and $null -ne $cache.Transcript -and
             (Test-TuiRecordProperty $cache 'RowStarts') -and $cache.Width -eq $Width -and $cache.Ascii -eq $State.StatusBar.Ascii -and
+            (Get-TuiDisplayValue -Value $cache -Name CodeGutter -Default $true) -eq $codeGutter -and
             $cache.Expanded -eq $State.Panels.ExpandTools -and $cache.PreviewLines -eq $State.StatusBar.ToolPreviewLines -and
             $cache.ReviewMode -eq $State.ReviewMode -and [string]::Equals($cache.LayoutKey, $layoutKey, [StringComparison]::Ordinal) -and
             ($cache.Busy -eq $State.SessionView.Busy -or -not ($result -and $result.CodeBlocks.Count))) {
             $limit = [Math]::Min($records.Count, $cache.Sources.Count)
             while ($reused -lt $limit -and [string]::Equals($cache.Sources[$reused].Role, $records[$reused].Role, [StringComparison]::Ordinal) -and
                 [string]::Equals($cache.Sources[$reused].Text, $records[$reused].Text, [StringComparison]::Ordinal) -and
+                (Get-TuiDisplayValue -Value $cache.Sources[$reused] -Name Diff -Default $false) -eq (Get-TuiRenderRecordDiff $records[$reused]) -and
                 ($records[$reused].Role -ne 'run' -or $cache.Sources[$reused].ExitCode -eq (Get-TuiRenderRecordExitCode $records[$reused]))) {
                 $reused++
             }
@@ -120,10 +125,11 @@ function Get-HarnessRenderModel {
             $record = $records[$recordIndex]
             $rowStarts.Add($all.Count)
             $entryRows.Add($cachedRowCount)
-            if ($records.Count -le 2048) {
-                $sources.Add([pscustomobject]@{ Role = $record.Role; Text = $record.Text; ExitCode = ($record.Role -eq 'run' ? (Get-TuiRenderRecordExitCode $record) : 0) })
-            }
+            $diffFlag = Get-TuiRenderRecordDiff $record
             $exitCode = $record.Role -eq 'run' ? (Get-TuiRenderRecordExitCode $record) : 0
+            if ($records.Count -le 2048) {
+                $sources.Add([pscustomobject]@{ Role = $record.Role; Text = $record.Text; ExitCode = $exitCode; Diff = $diffFlag })
+            }
             if ($record.Role -eq 'continuation' -or -not $record.Text -or
                 ($record.Role -eq 'tool-detail' -and -not $State.Panels.ExpandTools -and -not $State.ReviewMode)) {
                 if ($recordIndex -ge $cacheStart) {
@@ -153,11 +159,12 @@ function Get-HarnessRenderModel {
             if ($record.Role -notin @('notice', 'assistant', 'user', 'agent-footer', 'agent-calls') -and $record.Role -notlike 'tool-*') {
                 $all.Add($headingRow)
             }
-            $recordRows = if ($cache.Width -eq $Width -and $cache.Ascii -eq $State.StatusBar.Ascii -and $cache.Expanded -eq $State.Panels.ExpandTools -and $cache.PreviewLines -eq $State.StatusBar.ToolPreviewLines -and
+            $recordRows = if ($cache.Width -eq $Width -and $cache.Ascii -eq $State.StatusBar.Ascii -and (Get-TuiDisplayValue -Value $cache -Name CodeGutter -Default $true) -eq $codeGutter -and $cache.Expanded -eq $State.Panels.ExpandTools -and $cache.PreviewLines -eq $State.StatusBar.ToolPreviewLines -and
                 (Get-TuiDisplayValue -Value $cache -Name ReviewMode -Default $false) -eq $State.ReviewMode -and $cached -and
                 [string]::Equals($cached.Role, $record.Role, [StringComparison]::Ordinal) -and
                 [string]::Equals($cached.Text, $record.Text, [StringComparison]::Ordinal) -and
                 [string]::Equals($cached.BlocksText, $blocksText, [StringComparison]::Ordinal) -and
+                (Get-TuiDisplayValue -Value $cached -Name Diff -Default $false) -eq $diffFlag -and
                 ($record.Role -ne 'run' -or (Get-TuiDisplayValue -Value $cached -Name ExitCode -Default 0) -eq $exitCode)) {
                 $cached.Rows
             }
@@ -214,12 +221,12 @@ function Get-HarnessRenderModel {
             }
             elseif ($record.Role -in @('assistant', 'agent-calls')) {
                 if ($State.SessionView.Busy -and $recordIndex -eq $records.Count - 1) {
-                    $stream = Get-TuiStreamingMarkdown -Text $record.Text -Width $Width -Ascii $State.StatusBar.Ascii -Cache $streamingCache -Highlighters $highlighters
+                    $stream = Get-TuiStreamingMarkdown -Text $record.Text -Width $Width -Ascii $State.StatusBar.Ascii -CodeGutter $codeGutter -Cache $streamingCache -Highlighters $highlighters
                     $streamingCache = $stream.Cache
                     $stream.Rows
                 }
                 else {
-                    @(Get-TuiMarkdownRow -Text $record.Text -Width $Width -Ascii $State.StatusBar.Ascii -CodeBlocks $blocks -LineCache $null -NextLineCache $null -Highlighters $highlighters)
+                    @(Get-TuiMarkdownRow -Text $record.Text -Width $Width -Ascii $State.StatusBar.Ascii -CodeGutter $codeGutter -CodeBlocks $blocks -LineCache $null -NextLineCache $null -Highlighters $highlighters)
                 }
             }
             elseif (-not $State.ReviewMode -and -not $State.Panels.ExpandTools -and $record.Role -in @('approval', 'patch', 'patch-rollback', 'run', 'action', 'operation')) {
@@ -244,6 +251,15 @@ function Get-HarnessRenderModel {
                         New-TuiFrameRow '... Ctrl+O expand | F12 full log' -Color BrightBlack
                     })
             }
+            elseif ($record.Role -eq 'review') {
+                @(foreach ($line in [regex]::Split($record.Text, '\r\n|\n|\r')) {
+                        $safe = ConvertTo-HarnessSafeText $line
+                        $color = Get-TuiDiffLineColor -Line $safe -DefaultColor 'Default'
+                        foreach ($part in @(Split-TuiDisplayLine $safe $Width)) {
+                            New-TuiFrameRow $part -Color $color
+                        }
+                    })
+            }
             else {
                 @(foreach ($line in [regex]::Split($record.Text, '\r\n|\n|\r')) {
                         foreach ($part in @(Split-TuiDisplayLine (ConvertTo-HarnessSafeText $line) $Width)) {
@@ -264,7 +280,7 @@ function Get-HarnessRenderModel {
                 # Keep bounded frontend-only data; the pure renderer returns the next cache.
                 $entry = $null
                 if ($cachedRowCount + $recordRows.Count -le 32768) {
-                    $entry = [pscustomobject]@{ Role = $record.Role; Text = $record.Text; BlocksText = $blocksText; ExitCode = $exitCode; Rows = $recordRows; Heading = $headingRow }
+                    $entry = [pscustomobject]@{ Role = $record.Role; Text = $record.Text; BlocksText = $blocksText; ExitCode = $exitCode; Diff = $diffFlag; Rows = $recordRows; Heading = $headingRow }
                     $cachedRowCount += $recordRows.Count
                 }
                 $cachedRecords.Add($entry)
@@ -303,8 +319,9 @@ function Get-HarnessRenderModel {
                     $diff = '(no deterministic edits)'
                 }
                 foreach ($line in (ConvertTo-HarnessSafeText $diff).Split("`n")) {
+                    $color = Get-TuiDiffLineColor -Line $line -DefaultColor 'Default'
                     foreach ($part in @(Split-TuiDisplayLine $line $Width)) {
-                        $all.Add((New-TuiFrameRow $part -Color Yellow))
+                        $all.Add((New-TuiFrameRow $part -Color $color))
                     }
                 }
             }
@@ -348,7 +365,7 @@ function Get-HarnessRenderModel {
         }
         $allRows = $all.ToArray()
         $nextCache = [pscustomobject]@{
-            Width = $Width; Height = $Height; Ascii = $State.StatusBar.Ascii; Expanded = $State.Panels.ExpandTools
+            Width = $Width; Height = $Height; Ascii = $State.StatusBar.Ascii; CodeGutter = $codeGutter; Expanded = $State.Panels.ExpandTools
             ReviewMode      = $State.ReviewMode
             PreviewLines = $State.StatusBar.ToolPreviewLines; Start = $cacheStart; Records = $cachedRecords.ToArray()
             HighlighterRevision = $State.Highlighters.Revision; Highlighters = @{} + $State.Highlighters.Scripts
@@ -403,12 +420,12 @@ function Get-HarnessRenderModel {
     # enters the bounded persistent cache or alternate-width archives.
     $preparedLayout = if ($PrepareLayout) {
         [pscustomobject]@{
-            Width = $Width; Ascii = $State.StatusBar.Ascii; Expanded = $State.Panels.ExpandTools
+            Width = $Width; Ascii = $State.StatusBar.Ascii; CodeGutter = $codeGutter; Expanded = $State.Panels.ExpandTools
             PreviewLines = $State.StatusBar.ToolPreviewLines; LayoutKey = $layoutKey; Busy = $State.SessionView.Busy
             HighlighterRevision = $State.Highlighters.Revision; Highlighters = @{} + $State.Highlighters.Scripts
             HighlightFaults = @($highlighters.Faults.Keys); Cache = $nextCache; Transcript = $allRows
             Sources = @(foreach ($record in $records) {
-                    [pscustomobject]@{ Role = $record.Role; Text = $record.Text; ExitCode = ($record.Role -eq 'run' ? (Get-TuiRenderRecordExitCode $record) : 0) }
+                    [pscustomobject]@{ Role = $record.Role; Text = $record.Text; ExitCode = ($record.Role -eq 'run' ? (Get-TuiRenderRecordExitCode $record) : 0); Diff = (Get-TuiRenderRecordDiff $record) }
                 })
         }
     }
@@ -469,9 +486,92 @@ function Get-HarnessRenderModel {
         $status = Get-TuiSingleLine -Text ((@($bar.Mode; $step; $shortState) | Where-Object { $_ }) -join ' ') -Width $Width -Ascii $bar.Ascii
     }
     $statusRows = @($status); $actionRows = @()
-    $inputRows = @($State.Editor.Text -split '\r\n|\n|\r')
-    $inputHeight = [math]::Min([math]::Min(6, $Height - 4), [math]::Max(1, $inputRows.Count))
-    $commandRows = @(Get-TuiCommandRow -View $State -Width $Width -Limit ([math]::Min(5, [math]::Max(1, $Height - $inputHeight - 4))))
+    $search = Get-TuiDisplayValue -Value $State.Editor -Name Search -Default $null
+    $softWrap = [bool](Get-TuiDisplayValue -Value $State.Editor -Name SoftWrap -Default $true)
+    $hiddenAbove = 0
+    $hiddenBelow = 0
+    $visualEditorRows = [Collections.Generic.List[object]]::new()
+    $cursorVisualRow = 0
+    $cursorColumn = 2
+    if ($search) {
+        $matched = ($search.MatchIndex -ge 0 -and $search.MatchIndex -lt $State.Editor.History.Count) ? $State.Editor.History[$search.MatchIndex] : ''
+        $searchPrefix = ($search.MatchIndex -ge 0 ? '(reverse-i-search)' : '(failed reverse-i-search)') + "'" + (ConvertTo-HarnessSafeText $search.Query) + "': "
+        $matchPreview = (ConvertTo-HarnessSafeText $matched) -replace '[\r\n]+', ' '
+        $searchLine = Get-TuiSingleLine -Text ($searchPrefix + $matchPreview) -Width $Width -Ascii $bar.Ascii
+        $visualEditorRows.Add([pscustomobject]@{ Text = $searchLine; Prefix = ''; Color = 'Yellow' })
+        $cursorVisualRow = 0
+        $cursorColumn = [Math]::Min($Width - 1, (Get-TuiTextWidth (Get-TuiSingleLine -Text $searchPrefix -Width $Width -Ascii $bar.Ascii)))
+        $inputHeight = 1
+        $inputStart = 0
+    }
+    else {
+        $inputRows = @($State.Editor.Text -split '\r\n|\n|\r')
+        $prefixText = $State.Editor.Text.Substring(0, [Math]::Min($State.Editor.Cursor, $State.Editor.Text.Length))
+        $cursorLines = @($prefixText -split '\r\n|\n|\r')
+        $cursorLine = $cursorLines.Count - 1
+        if ($softWrap) {
+            $contentWidth = [Math]::Max(1, $Width - 2)
+            for ($lineIndex = 0; $lineIndex -lt $inputRows.Count; $lineIndex++) {
+                $lineText = ConvertTo-HarnessSafeText $inputRows[$lineIndex]
+                $chunks = @(Split-TuiEditorLine $lineText $contentWidth)
+                if ($lineIndex -eq $cursorLine) {
+                    $cursorSafe = ConvertTo-HarnessSafeText $cursorLines[-1]
+                    $rem = $cursorSafe.Length
+                    $placed = $false
+                    for ($c = 0; $c -lt $chunks.Count; $c++) {
+                        $chunk = $chunks[$c]
+                        $vIdx = $visualEditorRows.Count
+                        $visualEditorRows.Add([pscustomobject]@{ Text = $chunk; Prefix = ($c -eq 0 ? '> ' : '  '); Color = 'Default' })
+                        if (-not $placed) {
+                            if ($rem -lt $chunk.Length -or ($rem -eq $chunk.Length -and $c -eq $chunks.Count - 1)) {
+                                $cursorVisualRow = $vIdx
+                                $cursorColumn = 2 + (Get-TuiTextWidth $chunk.Substring(0, [Math]::Min($rem, $chunk.Length)))
+                                $placed = $true
+                            }
+                            else {
+                                $rem -= $chunk.Length
+                            }
+                        }
+                    }
+                }
+                else {
+                    for ($c = 0; $c -lt $chunks.Count; $c++) {
+                        $visualEditorRows.Add([pscustomobject]@{ Text = $chunks[$c]; Prefix = ($c -eq 0 ? '> ' : '  '); Color = 'Default' })
+                    }
+                }
+            }
+            $inputHeight = [math]::Min([math]::Min(6, $Height - 4), [math]::Max(1, $visualEditorRows.Count))
+            $inputStart = [Math]::Max(0, [Math]::Min($visualEditorRows.Count - $inputHeight, $cursorVisualRow - $inputHeight + 1))
+            $hiddenAbove = $inputStart
+            $hiddenBelow = [Math]::Max(0, $visualEditorRows.Count - ($inputStart + $inputHeight))
+        }
+        else {
+            $inputHeight = [math]::Min([math]::Min(6, $Height - 4), [math]::Max(1, $inputRows.Count))
+            $cursorVisualRow = $cursorLine
+            $inputStart = [Math]::Max(0, [Math]::Min($inputRows.Count - $inputHeight, $cursorLine - $inputHeight + 1))
+            $hiddenAbove = $inputStart
+            $hiddenBelow = [Math]::Max(0, $inputRows.Count - ($inputStart + $inputHeight))
+            for ($lineIndex = $inputStart; $lineIndex -lt [math]::Min($inputRows.Count, $inputStart + $inputHeight); $lineIndex++) {
+                $offset = 0; $indicator = ''
+                $lineText = ConvertTo-HarnessSafeText $inputRows[$lineIndex]
+                if ($lineIndex -eq $cursorLine) {
+                    $cursorText = ConvertTo-HarnessSafeText $cursorLines[-1]
+                    $marker = $bar.Ascii ? '...' : '…'
+                    $chunks = @(Split-TuiEditorLine $cursorText ($Width - 3 - $marker.Length))
+                    foreach ($chunk in ($chunks | Select-Object -SkipLast 1)) {
+                        $offset += $chunk.Length
+                    }
+                    if ($offset) {
+                        $indicator = $marker
+                    }
+                    $cursorColumn = 2 + (Get-TuiTextWidth ($indicator + $cursorText.Substring($offset)))
+                }
+                $line = Get-TuiSingleLine -Text ($indicator + $lineText.Substring($offset)) -Width ($Width - 2) -Ascii $bar.Ascii
+                $visualEditorRows.Add([pscustomobject]@{ Text = $line; Prefix = '> '; Color = 'Default' })
+            }
+        }
+    }
+    $commandRows = $search ? @() : @(Get-TuiCommandRow -View $State -Width $Width -Limit ([math]::Min(5, [math]::Max(1, $Height - $inputHeight - 4))))
     $paneHeight = $Height - $commandRows.Count - $inputHeight - 2
     $maxScroll = [Math]::Max(0, $allRows.Count - $paneHeight)
     $scroll = [Math]::Min($maxScroll, [Math]::Max(0, $State.Viewport.ScrollOffset))
@@ -490,36 +590,32 @@ function Get-HarnessRenderModel {
     while ($rows.Count -lt $paneHeight) {
         $rows.Add((New-TuiFrameRow ''))
     }
-    $prefix = $State.Editor.Text.Substring(0, [Math]::Min($State.Editor.Cursor, $State.Editor.Text.Length))
-    $cursorLines = @($prefix -split '\r\n|\n|\r')
-    $cursorLine = $cursorLines.Count - 1
-    $inputStart = [Math]::Max(0, [Math]::Min($inputRows.Count - $inputHeight, $cursorLine - $inputHeight + 1))
     $display = [Collections.Generic.List[string]]::new()
-    $cursorColumn = 2
-    for ($lineIndex = $inputStart; $lineIndex -lt [math]::Min($inputRows.Count, $inputStart + $inputHeight); $lineIndex++) {
-        $offset = 0; $indicator = ''
-        $lineText = ConvertTo-HarnessSafeText $inputRows[$lineIndex]
-        if ($lineIndex -eq $cursorLine) {
-            $cursorText = ConvertTo-HarnessSafeText $cursorLines[-1]
-            $marker = $bar.Ascii ? '...' : '…'
-            $chunks = @(Split-TuiEditorLine $cursorText ($Width - 3 - $marker.Length))
-            foreach ($chunk in ($chunks | Select-Object -SkipLast 1)) {
-                $offset += $chunk.Length
-            }
-            if ($offset) {
-                $indicator = $marker
-            }
-            $cursorColumn = 2 + (Get-TuiTextWidth ($indicator + $cursorText.Substring($offset)))
+    if ($search) {
+        $display.Add($visualEditorRows[0].Text)
+        $rows.Add((New-TuiFrameRow $visualEditorRows[0].Text -Color Yellow))
+    }
+    elseif ($softWrap) {
+        for ($vIdx = $inputStart; $vIdx -lt [Math]::Min($visualEditorRows.Count, $inputStart + $inputHeight); $vIdx++) {
+            $vRow = $visualEditorRows[$vIdx]
+            $display.Add($vRow.Text)
+            $rows.Add((New-TuiFrameRow ($State.ReviewMode ? '' : ($vRow.Prefix + $vRow.Text))))
         }
-        $line = Get-TuiSingleLine -Text ($indicator + $lineText.Substring($offset)) -Width ($Width - 2) -Ascii $bar.Ascii
-        $display.Add($line)
-        $rows.Add((New-TuiFrameRow ($State.ReviewMode ? '' : "> $line")))
+    }
+    else {
+        foreach ($vRow in $visualEditorRows) {
+            $display.Add($vRow.Text)
+            $rows.Add((New-TuiFrameRow ($State.ReviewMode ? '' : ($vRow.Prefix + $vRow.Text))))
+        }
     }
     foreach ($row in $commandRows) {
         $rows.Add($row)
     }
     $hints = if ($State.ReviewMode) {
         @('Enter approve', 'Esc back', 'PgUp/PgDn scroll')
+    }
+    elseif ($search) {
+        @('Enter accept', 'Ctrl+R older', 'Esc cancel')
     }
     elseif ($commandRows.Count) {
         @('Tab complete', 'Up/Down select', 'Esc close')
@@ -550,30 +646,45 @@ function Get-HarnessRenderModel {
     else {
         @('Enter send', 'Ctrl+J newline', 'F2 paste', 'F12 logs')
     }
-    $commandHint = $commandRows.Count ? '' : (Get-TuiCommandHint $State)
+    if (-not $State.ReviewMode -and -not $search -and ($hiddenAbove -gt 0 -or $hiddenBelow -gt 0)) {
+        $upMark = $bar.Ascii ? '^' : '↑'
+        $downMark = $bar.Ascii ? 'v' : '↓'
+        $overflow = @(
+            if ($hiddenAbove -gt 0) {
+                "$upMark$hiddenAbove"
+            }
+            if ($hiddenBelow -gt 0) {
+                "$downMark$hiddenBelow"
+            }
+        ) -join ' '
+        $hints = @("$overflow lines") + @($hints)
+    }
+    $commandHint = $commandRows.Count -or $search ? '' : (Get-TuiCommandHint $State)
     $help = Get-TuiSingleLine -Text ($commandHint ? $commandHint : (Get-TuiFittedHint $hints $Width)) -Width $Width -Ascii $bar.Ascii
     $rows.Add((New-TuiFrameRow $help -Color BrightBlack))
     $rows.Add((New-TuiFrameRow $status -Color Cyan))
     [pscustomobject]@{
-        HighlightFaults = @($highlighters.Faults.Keys)
-        Rows            = $rows.ToArray()
-        Width           = $Width
-        Height          = $Height
-        CursorRow       = $paneHeight + [Math]::Max(0, $cursorLine - $inputStart)
-        CursorColumn    = [Math]::Min($Width - 1, $cursorColumn)
-        Transcript      = $visible
-        AllTranscript   = $allRows
-        TranscriptStart = $start
-        PaneHeight      = $paneHeight
-        InputRows       = $display.ToArray()
-        InputHeight     = $inputHeight
-        MaxScroll       = $maxScroll
-        ScrollOffset    = $scroll
-        RenderCache     = $nextCache
-        PreparedLayout  = $preparedLayout
-        StatusRows      = $statusRows
-        ActionRows      = $actionRows
-        Status          = $status
-        Help            = $help
+        HighlightFaults    = @($highlighters.Faults.Keys)
+        Rows               = $rows.ToArray()
+        Width              = $Width
+        Height             = $Height
+        CursorRow          = $paneHeight + [Math]::Max(0, $cursorVisualRow - $inputStart)
+        CursorColumn       = [Math]::Min($Width - 1, $cursorColumn)
+        Transcript         = $visible
+        AllTranscript      = $allRows
+        TranscriptStart    = $start
+        PaneHeight         = $paneHeight
+        InputRows          = $display.ToArray()
+        InputHeight        = $inputHeight
+        InputOverflowAbove = $hiddenAbove
+        InputOverflowBelow = $hiddenBelow
+        MaxScroll          = $maxScroll
+        ScrollOffset       = $scroll
+        RenderCache        = $nextCache
+        PreparedLayout     = $preparedLayout
+        StatusRows         = $statusRows
+        ActionRows         = $actionRows
+        Status             = $status
+        Help               = $help
     }
 }

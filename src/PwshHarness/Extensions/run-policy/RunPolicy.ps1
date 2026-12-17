@@ -41,7 +41,7 @@ function Get-RunPolicyBatchMessage {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param([Parameter(Mandatory)]$View)
-    # One change per step is expected: an edit waits for its result before the next change to the file.
+    # One change per step is expected, and the engine restarts the count at a change: what follows an edit depends on it.
     if ($View.SingleCalls -lt 3 -or $View.Memory.BatchNudged -or $View.Progress.LastChanged) {
         return
     }
@@ -61,7 +61,8 @@ function Get-RunPolicyEditBatchMessage {
         return
     }
     $memory.EditStep = $View.Step
-    $memory.LoneEdits = ($View.LastCalls -join ',') -cin @('edit', 'write') ? [int]$memory.LoneEdits + 1 : 0
+    $name = $View.LastCalls.Count -eq 1 ? (Invoke-HarnessService -Harness $script:Harness -Name 'agent.tool.canonical-name' -Arguments @($View.LastCalls[0])) : ''
+    $memory.LoneEdits = $name -cin @('edit', 'write') ? [int]$memory.LoneEdits + 1 : 0
     if ($memory.LoneEdits -lt 1) {
         return
     }

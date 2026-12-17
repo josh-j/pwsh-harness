@@ -26,13 +26,17 @@ foreach ($candidate in @($rootPath, $output)) {
         }
     }
 }
+$isDevelopmentCheckout = [IO.Directory]::Exists((Join-Path $rootPath 'tests')) -or [IO.File]::Exists((Join-Path $rootPath 'build.ps1')) -or [IO.File]::Exists((Join-Path $rootPath 'ROADMAP.md'))
+$excludedTopDirectories = @('tests', 'bench', '.agents', '.forgejo', '.github', 'docs', 'public') + ($isDevelopmentCheckout ? @('tools') : @())
 $directories = [Collections.Generic.Queue[string]]::new()
 $directories.Enqueue($rootPath)
 $files = [Collections.Generic.List[object]]::new()
 $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 while ($directories.Count) {
-    foreach ($entry in Get-ChildItem -LiteralPath $directories.Dequeue() -Force | Sort-Object Name) {
+    $currentDirectory = $directories.Dequeue()
+    foreach ($entry in Get-ChildItem -LiteralPath $currentDirectory -Force | Sort-Object Name) {
         if ($entry.Name -in @('.git', '.hg', '.svn', 'out', 'state') -or $entry.FullName -eq $output -or
+            ($currentDirectory -ceq $rootPath -and $entry.PSIsContainer -and $entry.Name -in $excludedTopDirectories) -or
             $entry.Name -like '*.bundle.ps1' -or $entry.Name -like '*.log' -or $entry.Name -like '.env*' -or
             $entry.Name -in @('credentials.json', 'config.json', '.pwsh-harness-bundle.json')) {
             continue

@@ -36,7 +36,21 @@ function Write-HarnessAtomicFile {
         $options = [IO.FileStreamOptions]::new()
         $options.Mode = [IO.FileMode]::CreateNew; $options.Access = [IO.FileAccess]::Write; $options.Share = [IO.FileShare]::None
         if (-not $IsWindows) {
-            $mode = $Private ? [IO.UnixFileMode]384 : ($exists ? [IO.File]::GetUnixFileMode($Path) : [IO.UnixFileMode]438)
+            $mode = if ($Private) {
+                [IO.UnixFileMode]384
+            }
+            elseif ($exists) {
+                try {
+                    [IO.File]::GetUnixFileMode($Path)
+                }
+                catch [IO.FileNotFoundException] {
+                    $exists = $false
+                    [IO.UnixFileMode]438
+                }
+            }
+            else {
+                [IO.UnixFileMode]438
+            }
             $options.UnixCreateMode = $mode
         }
         $stream = [IO.FileStream]::new($temporary, $options)
@@ -65,9 +79,34 @@ function Write-HarnessAtomicFile {
             }
         }
         $null = & $validate
-        $swap = $exists ? { [IO.File]::Replace($temporary, $Path, [NullString]::Value) } : { [IO.File]::Move($temporary, $Path) }
+        $replaced = @{ Value = $false }
+        $swap = {
+            if ([IO.File]::Exists($Path)) {
+                try {
+                    [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+                    $replaced.Value = $true
+                }
+                catch [IO.FileNotFoundException] {
+                    [IO.File]::Move($temporary, $Path, $true)
+                    $replaced.Value = $false
+                }
+            }
+            else {
+                try {
+                    [IO.File]::Move($temporary, $Path)
+                    $replaced.Value = $false
+                }
+                catch [IO.IOException] {
+                    if (-not [IO.File]::Exists($Path)) {
+                        throw
+                    }
+                    [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+                    $replaced.Value = $true
+                }
+            }
+        }
         Invoke-HarnessFileRetry -Operation $swap -BeforeRetry $validate
-        if ($Private -and $exists) {
+        if ($Private -and ($exists -or $replaced.Value)) {
             # Windows keeps the replaced file's access list.
             Protect-HarnessPrivateItem ([IO.FileInfo]::new($Path))
         }

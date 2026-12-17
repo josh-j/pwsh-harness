@@ -19,6 +19,7 @@ function Get-AgentShell {
 # A presentation is how one model family sees the tools: names, descriptions, argument shapes and result text. An
 # extension registers one as the service agent.presentation.<id>, returning a descriptor with
 #   Names, Schemas, Retired            the tools it owns, their schemas and per-tool ignored arguments
+#   CanonicalNames                    optional name-only classification for batching policy (no dispatch authority)
 #   ValidateField, ValidateCall        optional extra checks of a decoded argument and of the whole call
 #   Map                                call -> @{ Name; Arguments } generic call, or @{ Handler = 'Command' | 'Task' }
 #   Format                             result text for a call it owns
@@ -93,6 +94,13 @@ function Test-AgentPresentedName {
     [CmdletBinding()]
     param([string]$Name)
     -not $script:PackTools.ContainsKey($Name) -and ($Name -cin @($script:PackWorkSchemas.Name) -or [bool](Find-AgentPresentation -Name $Name))
+}
+function Get-AgentCanonicalToolName {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Name)
+    $owner = Find-AgentPresentation -Name $Name
+    $owner -and $owner['CanonicalNames'] -and $owner.CanonicalNames[$Name] ? [string]$owner.CanonicalNames[$Name] : $Name
 }
 function Get-AgentArgumentError {
     # Names the rejected argument (only when it is a plain identifier: it is model output) and the
@@ -325,6 +333,9 @@ function Invoke-AgentPresentedTool {
             explore {
                 return Invoke-AgentExplore $Context $Call
             }
+            recall_result {
+                return Invoke-AgentRecall $Context $Call
+            }
             report_finding {
                 return Invoke-AgentFindingCheck $Context $Call
             }
@@ -380,7 +391,7 @@ function Format-AgentPresentedResult {
         rename_symbol {
             "Renamed $($Call.Arguments.Name) to $($Call.Arguments.NewName): $($Data.occurrences) occurrences in $(@($Data.renamed).Count) files.`n$(@($Data.renamed) -join "`n")$(@($Data.skipped).Count ? "`nNot renamed (parse errors): $(@($Data.skipped) -join ', ')" : '')`nString-built and dynamic references are not renamed; search for them."
         }
-        { $_ -cin @('update_plan', 'view_file_outline', 'view_code_item', 'find_symbol', 'explore', 'report_finding', 'check_file') } {
+        { $_ -cin @('update_plan', 'view_file_outline', 'view_code_item', 'find_symbol', 'explore', 'recall_result', 'report_finding', 'check_file') } {
             $Data.Output
         }
     }

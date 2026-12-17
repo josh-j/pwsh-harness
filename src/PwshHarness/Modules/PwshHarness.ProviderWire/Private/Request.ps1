@@ -257,6 +257,13 @@ function Test-OpenAIReasoningScope {
         return $false
     }
 }
+function ConvertFrom-OpenAIImagePart {
+    # The media type and base64 data of a canonical image_url part this transport built from an image reference.
+    [CmdletBinding()]
+    param($Part)
+    $url = [string]$Part.image_url.url
+    @{ MediaType = $url.Substring(5, $url.IndexOf(';') - 5); Data = $url.Substring($url.IndexOf(',') + 1) }
+}
 function New-OpenAIRequestBody {
     [CmdletBinding()]
     param([object]$Context, [switch]$DisableReasoning, [switch]$DisableTools)
@@ -264,6 +271,7 @@ function New-OpenAIRequestBody {
     $messages = @($Context.Messages | ForEach-Object { @{
                 role    = $_.Role
                 content = $_.Content
+                images  = $_.PSObject.Properties['Images'] ? $_.Images : $null
             } })
     $agent = $Context.PSObject.Properties['AgentTools'] -and $Context.AgentTools
     $cache = $null
@@ -281,7 +289,7 @@ function New-OpenAIRequestBody {
         else {
             foreach ($message in $Context.Messages) {
                 if (-not ($message.PSObject.Properties['NativeBatch'] -or ($message -is [Collections.IDictionary] -and $message.ContainsKey('NativeBatch')))) {
-                    @{ role = $message.Role; content = $message.Content }
+                    @{ role = $message.Role; content = $message.Content; images = $message.PSObject.Properties['Images'] ? $message.Images : $null }
                     continue
                 }
                 $batch = $message.NativeBatch
@@ -320,7 +328,7 @@ function New-OpenAIRequestBody {
                 if ($message.role -cnotin @('system', 'user', 'assistant', 'tool')) {
                     throw 'Invalid agent message role.'
                 }
-                $wire = [ordered]@{ role = [string]$message.role; content = $message.content }
+                $wire = [ordered]@{ role = [string]$message.role; content = $message.content; images = $message['images'] }
                 # A process restart deliberately loses private signatures. Preserve the useful exchange as
                 # plain context rather than emitting signed native calls without their required signature.
                 $missingSignature = $message['provider_signed'] -and (-not $cache -or -not $cache.Turns.ContainsKey([string]$message.provider_turn))
@@ -412,6 +420,18 @@ function New-OpenAIRequestBody {
         if ($null -ne $message.content -and $message.content -isnot [string]) {
             throw 'Message content must be text; wire content parts are transport-owned.'
         }
+        # A user message's images travel as data-URL image_url parts before its text; no other field is added.
+        if ($message['images'] -and $message.role -ceq 'user') {
+            $message.content = @(foreach ($image in $message.images) {
+                    if (-not $image['Data']) {
+                        throw 'An image part has no data.'
+                    }
+                    @{ type = 'image_url'; image_url = @{ url = "data:$($image.MediaType);base64,$($image.Data)" } }
+                }) + @(if ($message.content) {
+                    @{ type = 'text'; text = [string]$message.content }
+                })
+        }
+        $message.Remove('images')
     }
     $modelProfile = if ($Context.PSObject.Properties['Profile']) {
         $Context.Profile
@@ -532,7 +552,7 @@ function New-OpenAIRequestBody {
             }
             foreach ($index in @($system + $previous + @($messages.Count - 1) | Select-Object -Unique)) {
                 $source = $messages[$index]
-                if ($source.content -isnot [string] -or -not $source.content) {
+                if (-not $source.content) {
                     continue
                 }
                 # Copy: wire messages are shared with the turn cache.
@@ -540,7 +560,7 @@ function New-OpenAIRequestBody {
                 foreach ($key in @($source.Keys)) {
                     $copy[$key] = $source[$key]
                 }
-                $copy.content = @(@{ type = 'text'; text = $source.content; cache_control = $control })
+                $copy.content = $source.content -is [string] ? @(@{ type = 'text'; text = $source.content; cache_control = $control }) : @(@($source.content | Select-Object -SkipLast 1) + @((@{} + $source.content[-1]) + @{ cache_control = $control }))
                 $messages[$index] = $copy
             }
             $body.messages = $messages

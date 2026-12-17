@@ -31,8 +31,15 @@ function Get-TuiChangedRow {
         $after = @($Frame.Rows[$index].Segments)
         $changed = $before.Count -ne $after.Count
         for ($segment = 0; -not $changed -and $segment -lt $after.Count; $segment++) {
+            $beforeStyle = $before[$segment].PSObject.Properties['Style'] ? [string]$before[$segment].Style : ''
+            $afterStyle = $after[$segment].PSObject.Properties['Style'] ? [string]$after[$segment].Style : ''
+            $beforeBg = $before[$segment].PSObject.Properties['Background'] ? [string]$before[$segment].Background : ''
+            $afterBg = $after[$segment].PSObject.Properties['Background'] ? [string]$after[$segment].Background : ''
+            $beforeUrl = $before[$segment].PSObject.Properties['Url'] ? [string]$before[$segment].Url : ''
+            $afterUrl = $after[$segment].PSObject.Properties['Url'] ? [string]$after[$segment].Url : ''
             $changed = -not [string]::Equals($before[$segment].Text, $after[$segment].Text, [StringComparison]::Ordinal) -or
-            $before[$segment].Color -cne $after[$segment].Color
+            $before[$segment].Color -cne $after[$segment].Color -or $beforeStyle -cne $afterStyle -or
+            $beforeBg -cne $afterBg -or -not [string]::Equals($beforeUrl, $afterUrl, [StringComparison]::Ordinal)
         }
         if ($changed) {
             $index
@@ -198,14 +205,61 @@ function New-TuiTerminalRescue {
         })
     $context = $e::Parameter([Runtime.InteropServices.PosixSignalContext], 'context')
     $handler = $e::Lambda([Action[Runtime.InteropServices.PosixSignalContext]], $e::Block([void], [Linq.Expressions.Expression[]]$guarded), [Linq.Expressions.ParameterExpression[]]@($context)).Compile()
-    [pscustomobject]@{ Handler = $handler; Registration = [Runtime.InteropServices.PosixSignalRegistration]::Create([Runtime.InteropServices.PosixSignal]::SIGQUIT, $handler) }
+    $signals = @([Runtime.InteropServices.PosixSignal]::SIGQUIT, [Runtime.InteropServices.PosixSignal]::SIGTERM, [Runtime.InteropServices.PosixSignal]::SIGHUP)
+    $registrations = [Collections.Generic.List[object]]::new()
+    $registeredSignals = [Collections.Generic.List[Runtime.InteropServices.PosixSignal]]::new()
+    foreach ($signal in $signals) {
+        try {
+            $registrations.Add([Runtime.InteropServices.PosixSignalRegistration]::Create($signal, $handler))
+            $registeredSignals.Add($signal)
+        }
+        catch [PlatformNotSupportedException] {
+            Write-Verbose "Signal $signal is not supported on this platform." -Verbose:($VerbosePreference -eq 'Continue')
+        }
+    }
+    [pscustomobject]@{
+        Handler       = $handler
+        Registration  = $registrations.Count ? $registrations[0] : $null
+        Registrations = $registrations.ToArray()
+        Signals       = $registeredSignals.ToArray()
+    }
 }
 function Restore-TuiTerminalState {
     [CmdletBinding()]
     param($Terminal)
     if ($Terminal.PSObject.Properties['Rescue'] -and $Terminal.Rescue) {
-        $Terminal.Rescue.Registration.Dispose()
+        if ($Terminal.Rescue.PSObject.Properties['Registrations'] -and $Terminal.Rescue.Registrations) {
+            foreach ($registration in $Terminal.Rescue.Registrations) {
+                if ($registration) {
+                    $registration.Dispose()
+                }
+            }
+        }
+        elseif ($Terminal.Rescue.PSObject.Properties['Registration'] -and $Terminal.Rescue.Registration) {
+            $Terminal.Rescue.Registration.Dispose()
+        }
         $Terminal.Rescue = $null
+    }
+    if ($Terminal.PSObject.Properties['MouseActive'] -and $Terminal.MouseActive) {
+        try {
+            $Terminal.Api.Write("`e[?1006l`e[?1000l")
+        }
+        catch {
+            Write-Verbose "Could not disable mouse reporting: $_" -Verbose:($VerbosePreference -eq 'Continue')
+        }
+        $Terminal.MouseActive = $false
+    }
+    if ($Terminal.PSObject.Properties['SyncOutput']) {
+        $Terminal.SyncOutput = $false
+    }
+    if ($Terminal.PSObject.Properties['BracketedPaste'] -and $Terminal.BracketedPaste) {
+        try {
+            $Terminal.Api.Write("`e[?2004l")
+        }
+        catch {
+            Write-Verbose "Could not disable bracketed paste: $_" -Verbose:($VerbosePreference -eq 'Continue')
+        }
+        $Terminal.BracketedPaste = $false
     }
     if ($Terminal.InlineActive) {
         try {
@@ -327,6 +381,7 @@ function New-TuiConsoleTerminal {
         Kind = 'Console'; Api = $ConsoleApi; Capabilities = $Capabilities
         SupportsVirtualTerminal = $Capabilities.SupportsVT; Interactive = $true
         Previous = $null; Changed = [ordered]@{}; Entered = $false; Rescue = $null
+        BracketedPaste = $false; NoColor = $false; SyncOutput = $false; Mouse = $false; MouseActive = $false
         Inline = $false; InlineActive = $false; InlineState = $null; InlineContinue = $false
     }
     # Inline rows on Windows stop short of the last column: the console marks a row written to its last column as
@@ -349,8 +404,13 @@ function New-TuiConsoleTerminal {
             & $setState $this $name $utf8
         }
         & $setState $this 'Control' $true
+        $noColor = -not [string]::IsNullOrEmpty($env:NO_COLOR) -or ([string]($this.Api.Get('Rendering')) -ceq 'PlainText')
+        $this.NoColor = $noColor
+        $this.SyncOutput = $this.SupportsVirtualTerminal -and -not $noColor
         if ($UseAlternate -or $this.Inline) {
-            & $setState $this 'Rendering' 'Ansi'
+            if (-not $noColor) {
+                & $setState $this 'Rendering' 'Ansi'
+            }
             if ($this.Capabilities.CursorObservable) {
                 & $setState $this 'Cursor' $false
             }
@@ -363,8 +423,18 @@ function New-TuiConsoleTerminal {
                 $this.InlineActive = $true
             }
         }
+        if ($this.SupportsVirtualTerminal) {
+            $this.Api.Write("`e[?2004h")
+            $this.BracketedPaste = $true
+            if ($this.Mouse) {
+                $this.Api.Write("`e[?1000h`e[?1006h")
+                $this.MouseActive = $true
+            }
+        }
         if ($this.Api.Kind -ceq 'ConsoleApi' -and -not $this.Rescue) {
-            $this.Rescue = & $rescue ($this.Entered ? "`e[0m`e[?25h`e[?1049l" : "`r`n`e[0m`e[?25h") $this.Changed
+            $pasteReset = $this.BracketedPaste ? "`e[?2004l" : ''
+            $mouseReset = $this.MouseActive ? "`e[?1006l`e[?1000l" : ''
+            $this.Rescue = & $rescue ($this.Entered ? "${mouseReset}${pasteReset}`e[0m`e[?25h`e[?1049l" : "${mouseReset}${pasteReset}`r`n`e[0m`e[?25h") $this.Changed
         }
     }.GetNewClosure()
     $terminal | Add-Member ScriptMethod Restore { & $restoreState $this }.GetNewClosure()
@@ -380,8 +450,12 @@ function New-TuiConsoleTerminal {
                 return
             }
         }
+        $hasGet = [bool]$this.Api.PSObject.Methods['Get']
+        $noColor = $this.NoColor -or -not [string]::IsNullOrEmpty($env:NO_COLOR) -or ([string]($hasGet ? $this.Api.Get('Rendering') : $PSStyle.OutputRendering) -ceq 'PlainText')
+        $useSync = [bool]$this.SyncOutput -and -not $noColor
         if ($this.Inline) {
-            $draw = & $inlineDraw $this.InlineState $Frame $ServiceInput -Continue:($this.InlineContinue -and -not $this.InlineState)
+            $isWindowsConsole = $hasGet ? [bool]$this.Api.Get('IsWindows') : $IsWindows
+            $draw = & $inlineDraw $this.InlineState $Frame $ServiceInput -Continue:($this.InlineContinue -and -not $this.InlineState) -Windows $isWindowsConsole -NoColor $noColor -SyncOutput:$useSync
             $this.InlineContinue = $false
             & $writeFrame $this.Api $draw.Text $ServiceInput
             $this.InlineState = $draw.State
@@ -397,21 +471,68 @@ function New-TuiConsoleTerminal {
             return
         }
         $builder = [Text.StringBuilder]::new()
+        if ($useSync) {
+            $null = $builder.Append("`e[?2026h")
+        }
         $null = $builder.Append("`e[?25l")
         foreach ($index in $changed) {
             $null = $builder.Append("`e[$($index+1);1H`e[2K")
+            $hadStyle = $false
             foreach ($segment in $Frame.Rows[$index].Segments) {
+                if ($noColor) {
+                    $null = $builder.Append((& $safeText $segment.Text))
+                    continue
+                }
+                $segStyle = $segment.PSObject.Properties['Style'] ? [string]$segment.Style : ''
+                $segBg = $segment.PSObject.Properties['Background'] ? [string]$segment.Background : ''
+                $segUrl = $segment.PSObject.Properties['Url'] ? [string]$segment.Url : ''
+                $sgr = switch ($segStyle) {
+                    'Bold' {
+                        "`e[1m"
+                    }
+                    'Dim' {
+                        "`e[2m"
+                    }
+                    'Italic' {
+                        "`e[3m"
+                    }
+                    'Underline' {
+                        "`e[4m"
+                    }
+                    'Strikethrough' {
+                        "`e[9m"
+                    }
+                    'BoldItalic' {
+                        "`e[1;3m"
+                    }
+                    default {
+                        ''
+                    }
+                }
+                $bgCode = ($segBg -and $segBg -cne 'Default') ? $PSStyle.Background.$segBg : ''
                 $color = if ($segment.Color -eq 'Default') {
                     $PSStyle.Reset
                 }
                 else {
-                    $PSStyle.Foreground.($segment.Color)
+                    ($hadStyle ? $PSStyle.Reset : '') + $PSStyle.Foreground.($segment.Color)
                 }
-                $null = $builder.Append($color).Append((& $safeText $segment.Text))
+                $null = $builder.Append($color).Append($bgCode).Append($sgr)
+                if ($segUrl -and $this.SupportsVirtualTerminal) {
+                    $null = $builder.Append("`e]8;;").Append($segUrl).Append("`e\").Append((& $safeText $segment.Text)).Append("`e]8;;`e\")
+                }
+                else {
+                    $null = $builder.Append((& $safeText $segment.Text))
+                }
+                $hadStyle = [bool]$sgr -or [bool]$bgCode
             }
-            $null = $builder.Append($PSStyle.Reset)
+            if (-not $noColor) {
+                $null = $builder.Append($PSStyle.Reset)
+            }
         }
         $null = $builder.Append("`e[$($Frame.CursorRow+1);$($Frame.CursorColumn+1)H`e[?25h")
+        if ($useSync) {
+            $null = $builder.Append("`e[?2026l")
+        }
         & $writeFrame $this.Api $builder.ToString() $ServiceInput
         $this.Previous = $Frame
     }.GetNewClosure()

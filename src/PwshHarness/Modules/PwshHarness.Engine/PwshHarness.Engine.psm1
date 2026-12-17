@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 $script:ContractsManifest = (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '../PwshHarness.Abstractions') -Filter '*.psd1').FullName
 $script:ContractsModule = Import-Module $script:ContractsManifest -PassThru
 $private = @(
-    'Stages', 'Profiles', 'Budget', 'Clock', 'RateLimit', 'Usage', 'Lifecycle', 'AgentAuthority', 'ExtensionTrust',
+    'Stages', 'Images', 'Profiles', 'Budget', 'Clock', 'RateLimit', 'Usage', 'Lifecycle', 'AgentAuthority', 'ExtensionTrust',
     'AgentTools', 'RunPolicy', 'AgentCalls', 'AgentLoop', 'Operations', 'OperationFiles', 'EventContracts', 'Events',
     'Points', 'Settings', 'Facade', 'Extensions', 'Sessions', 'ActionBinding', 'Validation', 'Context',
     'HostSettings', 'HostLifecycle', 'HostSessions', 'HostTurns', 'HostContext', 'HostActions'

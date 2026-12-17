@@ -1,4 +1,14 @@
 #Requires -Version 7.6
+$script:TuiColors = [Collections.Generic.HashSet[string]]::new([string[]]@('Default', 'Black', 'Red', 'Green', 'Yellow', 'Blue', 'Magenta', 'Cyan', 'White', 'BrightBlack', 'BrightRed', 'BrightGreen', 'BrightYellow', 'BrightBlue', 'BrightMagenta', 'BrightCyan', 'BrightWhite'), [StringComparer]::OrdinalIgnoreCase)
+$script:TuiStyles = [Collections.Generic.HashSet[string]]::new([string[]]@('', 'Bold', 'Dim', 'Italic', 'Underline', 'Strikethrough', 'BoldItalic'), [StringComparer]::Ordinal)
+function Test-TuiSafeLinkUrl {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Url)
+    if (-not $Url -or $Url.Length -gt 2048 -or $Url -match '[\x00-\x1F\x7F\s]') {
+        return $false
+    }
+    $Url -match '^(?i)(?:https?|file)://[^\s\x00-\x1F\x7F]+$'
+}
 function Test-TuiRecordProperty {
     [CmdletBinding()]
     param($Record, [string]$Name)
@@ -45,6 +55,18 @@ function Update-TuiSessionView {
                     })
             }
             $session.NextPromptSummary = ''
+            $images = @(Get-TuiDisplayValue $Payload Images @())
+            if ($images.Count -and -not (Get-TuiDisplayValue $Payload Resumed $false)) {
+                $labels = @($images | ForEach-Object { Get-HarnessImageLabel $_ }) -join "`n"
+                $prompt = @($session.Records | Where-Object Role -EQ 'user' | Select-Object -Last 1)
+                if ($prompt.Count) {
+                    $prompt[0].Text = $prompt[0].Text + "`n" + $labels
+                }
+            }
+            if ($View.StatusBar.StatusItems.ContainsKey('images')) {
+                $View.StatusBar.StatusItems.Remove('images')
+                $View.StatusBar.StatusText = ($View.StatusBar.StatusItems.Values -join ' ')
+            }
             $View.StatusBar.ExtensionNotice = ''
             $View.StatusBar.Text = 'Streaming'
         }
@@ -223,12 +245,13 @@ function Split-TuiDisplayLine {
 function Split-TuiEditorLine {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Text, [int]$Width)
+    $limit = [Math]::Max(1, $Width)
     foreach ($line in (ConvertTo-HarnessSafeText $Text).Split("`n")) {
-        foreach ($part in @(Split-TuiDisplayLine $line $Width)) {
+        $parts = @(Split-TuiDisplayLine $line $limit)
+        foreach ($part in $parts) {
             $part
         }
-        $cells = Get-TuiTextWidth $line
-        if ($cells -gt 0 -and $cells % $Width -eq 0) {
+        if ($parts.Count -and (Get-TuiTextWidth $parts[-1]) -ge $limit) {
             ''
         }
     }

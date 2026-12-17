@@ -86,15 +86,20 @@ function New-TuiToolViewRecord {
     }
     $body = (@([regex]::Split($body, '\r\n|\n|\r')) | ForEach-Object { ConvertTo-HarnessSafeText $_ -EscapeControls }) -join "`n"
     if ($body.Length -gt 8192) {
-        $start = $status -eq 'waiting' ? 0 : ($body.Length - 8192)
+        $originalLength = $body.Length
+        $keepHead = $status -eq 'waiting'
+        $start = $keepHead ? 0 : ($originalLength - 8192)
         if ([char]::IsLowSurrogate($body[$start])) {
             $start++
         }
-        $length = [math]::Min(8192, $body.Length - $start)
-        if ([char]::IsHighSurrogate($body[$start + $length - 1])) {
+        $length = [math]::Min(8192, $originalLength - $start)
+        if ($length -gt 0 -and [char]::IsHighSurrogate($body[$start + $length - 1])) {
             $length--
         }
-        $body = $body.Substring($start, $length)
+        $slice = $body.Substring($start, $length)
+        $omitted = $originalLength - $slice.Length
+        $notice = $keepHead ? "[output truncated; $omitted trailing chars omitted; F12 full log]" : "[output truncated; $omitted earlier chars omitted; F12 full log]"
+        $body = $keepHead ? ($slice + "`n" + $notice) : ($notice + "`n" + $slice)
     }
     $label = ConvertTo-HarnessSafeText $label -EscapeControls
     [pscustomobject]@{ Role = 'tool-' + $status; Text = $label + ($body ? "`n$body" : ''); Label = $label; Call = $Call; Diff = [bool]$diff }
@@ -212,13 +217,14 @@ function ConvertTo-TuiToolTranscript {
             }
         }
     }
-    $lastRunId = $runId; $runId = ''; $summarySeen = $false
+    $lastRunId = $runId; $runId = ''; $summarySeen = $false; $stepText = ''
     foreach ($record in $Records) {
         $metadata = Get-TuiDisplayValue $record Metadata
         $runId = Get-TuiDisplayValue -Value $metadata -Name RunId -Default $runId
         $id = Get-TuiDisplayValue -Value $metadata -Name CallId -Default (Get-TuiDisplayValue $metadata AgentCallId)
         $key = "$runId`0$id"
         if ($record.Role -eq 'agent-calls') {
+            $stepText = [string]$record.Text
             if ($record.Text) {
                 [pscustomobject]@{ Role = 'assistant'; Text = $record.Text }
             }
@@ -246,7 +252,12 @@ function ConvertTo-TuiToolTranscript {
             }
             [pscustomobject]@{ Role = 'tool-detail'; Text = $record.Text }
         }
-        elseif ($record.Text -and $record.Role -ne 'continuation') {
+        elseif ($record.Role -eq 'history-note') {
+            # What the model is told about an interrupted run or an undo reads as a notice, not a role heading.
+            [pscustomobject]@{ Role = 'notice'; Text = $record.Text }
+        }
+        elseif ($record.Text -and $record.Role -ne 'continuation' -and -not ($record.Role -eq 'agent-stop' -and $record.Text -ceq $stepText)) {
+            # A stopped run's final text is its last step's text, already shown with that step's calls.
             $record
         }
         $summary = Get-TuiDisplayValue $metadata Summary
@@ -308,6 +319,23 @@ function Get-TuiToolMark {
     $frames = $pair[[int](-not $Ascii)]
     $frames[$Index % $frames.Length]
 }
+function Get-TuiDiffLineColor {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Line, [string]$DefaultColor = 'BrightBlack')
+    if ($Line -match '^(?:---|\+\+\+)[ \t]') {
+        return 'BrightCyan'
+    }
+    if ($Line.StartsWith('@@', [StringComparison]::Ordinal)) {
+        return 'Cyan'
+    }
+    if ($Line.StartsWith('-', [StringComparison]::Ordinal)) {
+        return 'Red'
+    }
+    if ($Line.StartsWith('+', [StringComparison]::Ordinal)) {
+        return 'Green'
+    }
+    $DefaultColor
+}
 function Get-TuiToolRow {
     [CmdletBinding()]
     param($Record, [int]$Width, [bool]$Ascii, [int]$Limit, [bool]$Expanded)
@@ -331,7 +359,7 @@ function Get-TuiToolRow {
     $isDiff = $status -eq 'waiting' -or (Get-TuiDisplayValue -Value $Record -Name Diff -Default $false)
     if ($isDiff -and $status -ne 'waiting' -and -not $Expanded) {
         # The compact view of a finished edit is its changed lines, first to last; Ctrl+O shows the context too.
-        $body = @($body | Where-Object { $_ -match '^[+-]' })
+        $body = @($body | Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(?:---|\+\+\+)[ \t]' })
     }
     $head = $isDiff
     $preview = $Expanded ? $body : ($head ? @($body | Select-Object -First $Limit) : @($body | Select-Object -Last $Limit))
@@ -339,9 +367,28 @@ function Get-TuiToolRow {
     if ($more -gt 0 -and -not $head) {
         New-TuiFrameRow (($Ascii ? '...' : '…') + " $more earlier lines | Ctrl+O / F12") -Color BrightBlack
     }
+    $contentWidth = [Math]::Max(1, $Width - 2)
     foreach ($line in $preview) {
-        $color = $status -eq 'error' -or ($isDiff -and $line.StartsWith('-')) ? 'Red' : ($line.StartsWith('Risk: ') -or $line.StartsWith('Rules updated: ') ? 'Yellow' : ($isDiff -and $line.StartsWith('+') ? 'Green' : 'BrightBlack'))
-        New-TuiFrameRow (Get-TuiSingleLine -Text ('  ' + $line) -Width $Width -Ascii $Ascii) -Color $color
+        $color = if ($status -eq 'error') {
+            'Red'
+        }
+        elseif ($line.StartsWith('Risk: ', [StringComparison]::Ordinal) -or $line.StartsWith('Rules updated: ', [StringComparison]::Ordinal) -or $line.StartsWith('[output truncated;', [StringComparison]::Ordinal)) {
+            'Yellow'
+        }
+        elseif ($isDiff) {
+            Get-TuiDiffLineColor -Line $line -DefaultColor 'BrightBlack'
+        }
+        else {
+            'BrightBlack'
+        }
+        if ($Expanded) {
+            foreach ($part in @(Split-TuiDisplayLine $line $contentWidth)) {
+                New-TuiFrameRow ('  ' + $part) -Color $color
+            }
+        }
+        else {
+            New-TuiFrameRow (Get-TuiSingleLine -Text ('  ' + $line) -Width $Width -Ascii $Ascii) -Color $color
+        }
     }
     if ($more -gt 0 -and $head) {
         New-TuiFrameRow (($Ascii ? '...' : '…') + " $more more | Ctrl+O / F12") -Color BrightBlack

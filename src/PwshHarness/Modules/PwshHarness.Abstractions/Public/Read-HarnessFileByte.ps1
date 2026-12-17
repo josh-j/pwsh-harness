@@ -22,7 +22,10 @@ function Read-HarnessFileByte {
         if ($snapshot.Item) {
             $stream = $null; $handle = $null
             try {
-                if ($script:NoFollowOpen) {
+                if (-not $IsWindows) {
+                    if (-not $script:NoFollowOpen -or -not $script:NoFollowFlags) {
+                        throw [NotSupportedException]::new('Unix no-follow file open (O_NOFOLLOW) is unavailable on this runtime; refusing to open without symlink protection.')
+                    }
                     $handle = $script:NoFollowOpen.Invoke($null, @([string]$read.Path, $script:NoFollowFlags.psobject.BaseObject, 0, $true, $false, $null))
                     if ($handle.IsInvalid) {
                         throw [IO.IOException]::new('Physical read refused a symbolic link.')

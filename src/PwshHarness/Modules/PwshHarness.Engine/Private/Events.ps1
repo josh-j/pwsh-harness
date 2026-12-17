@@ -72,12 +72,13 @@ function Publish-EngineEvent {
     [CmdletBinding()]
     param($Store, [string]$EventName, [object]$Payload, $SchemaTarget = $null)
     $version = Assert-EngineEventPayload -Store $Store -Name $EventName -Payload $Payload -SchemaTarget $SchemaTarget
-    $previous = Enter-EngineAgentTiming Events
+    $timing = $Store['ActiveTiming']
+    $previous = Enter-EngineAgentTiming -Timing $timing -Name Events
     try {
         Invoke-EngineEventHandler -Store $Store -EventName $EventName -Payload $Payload -Version $version
     }
     finally {
-        $null = Enter-EngineAgentTiming $previous
+        $null = Enter-EngineAgentTiming -Timing $timing -Name $previous
     }
 }
 function Invoke-EngineEventHandler {
@@ -154,7 +155,7 @@ function Write-EngineFault {
             Publish-EngineEvent -Store $Store -EventName ExtensionStatusChanged -Payload $fault
         }
     }
-    if (-not $Store.ReportingFault) {
+    if (-not $Store.ReportingFault -and -not $Store.Disposed) {
         $Store.ReportingFault = $true
         try {
             Publish-EngineEvent -Store $Store -EventName ExtensionFaulted -Payload $fault

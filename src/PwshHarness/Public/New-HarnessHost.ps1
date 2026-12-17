@@ -59,7 +59,7 @@ function New-HarnessHost {
     $hostInstance = PwshHarness.Engine\New-HarnessHost -ConfigDirectory $configDir -DataDirectory $dataDir `
         -ConfigPath $ConfigPath -Options $Options -ExtensionPaths @() `
         -ManifestReader $dataFileReader -EnvironmentPrefix 'PWSH_HARNESS_' -ProfileDirectory $ProfileDirectory -BuiltinDirectory $builtinDirectory `
-        -TrustedReaderDirectory @((Join-Path $builtinDirectory 'openai-compatible'), (Join-Path $builtinDirectory 'google-gemini')) -PreferredProvider OpenAICompatible `
+        -TrustedReaderDirectory @((Join-Path $builtinDirectory 'openai-compatible'), (Join-Path $builtinDirectory 'google-gemini'), (Join-Path $builtinDirectory 'openai-responses')) -PreferredProvider OpenAICompatible `
         -SavedCredentialFactory { param($service) New-HarnessCredentialStore $service }
     # One host-provided location for shipped prompts and skills, so extensions never walk relative paths to the data directory.
     $dataRoot = Join-Path $project 'Data'
@@ -72,6 +72,8 @@ function New-HarnessHost {
         }
         $hostInstance | Add-Member NoteProperty ExtensionAuthoring $authoring.Value[0]
     }
+    # Agent settings belong to the host; web_fetch is advertised only after the user turns this on.
+    $hostInstance.Settings.Declare('Agent.WebFetch', [bool], $false)
     $hostInstance.Settings.Declare('Tui.Ascii', [bool], $false)
     $hostInstance.Settings.Declare('Tui.Inline', [bool], $true)
     $hostInstance.Settings.Declare('Tui.ContinueAfterAction', [bool], $true)
@@ -222,6 +224,7 @@ function New-HarnessHost {
             [pscustomobject]@{ Action = 'Send'; Prompt = $prompt; DisplayPrompt = ('/init ' + $guidance).TrimEnd() }
         }.GetNewClosure(), 'Ask the agent to explore this project and write or improve its AGENTS.md; text after /init adds guidance.', '/init [guidance]')
     $hostInstance.ExtensionLoader.Load($ExtensionPaths)
+    Register-HarnessCustomCommand -HarnessHost $hostInstance -ProjectPath ($Options.ContainsKey('ContextPath') ? [string]$Options.ContextPath : (Get-Location).ProviderPath)
     foreach ($eventName in @('ext.core-commands.ConversationReset', 'ext.core-commands.ConversationRestored')) {
         $hostInstance.Events.Subscribe($eventName, 'root-agent-authority-' + $eventName, {
                 param($payload) $agentControl.RevokeConversation($payload.SessionId)
@@ -249,4 +252,69 @@ function New-HarnessHost {
     }.GetNewClosure() -Force
     $script:Hosts[$hostInstance.Id] = [WeakReference]::new($hostInstance)
     $hostInstance
+}
+
+function Get-HarnessCustomCommandFile {
+    # The project prompt file overrides the per-user one; a refused file (link, over 16 KiB, not UTF-8) throws.
+    [CmdletBinding()]
+    param([string[]]$Directory, [string]$Name)
+    foreach ($candidate in $Directory) {
+        $path = Join-Path $candidate "$Name.md"
+        if ([IO.File]::Exists($path)) {
+            $text = (Read-HarnessTextFile -Path $path -MaximumBytes 16384 -NoHardLinks).Text
+            $header = [regex]::Match($text, '\A---\r?\n(?<header>[\s\S]{0,4096}?)\r?\n---(?:\r?\n|\z)')
+            $description = [regex]::Match($header.Groups['header'].Value, '(?m)^description:[ \t]*(?<text>[^\r\n]*)').Groups['text'].Value.Trim().Trim('"', "'")
+            return [pscustomobject]@{ Description = ($description -replace '[\s\p{Cc}\p{Cf}]+', ' ').Trim(); Body = $text.Substring($header.Length).Trim() }
+        }
+    }
+}
+function Register-HarnessCustomCommand {
+    # Markdown prompt files become slash commands. Names are found when the host starts; the body is read when the
+    # command runs, so an edit applies at once and a new file appears in /help after a restart.
+    [CmdletBinding()]
+    param($HarnessHost, [string]$ProjectPath)
+    $user = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($HarnessHost.ConfigService.GetPath()))) 'commands'
+    $project = [IO.Path]::GetFullPath($ProjectPath)
+    $project = Join-Path ([IO.File]::Exists($project) ? [IO.Path]::GetDirectoryName($project) : $project) '.agents/commands'
+    $names = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($directory in @($project, $user)) {
+        if ([IO.Directory]::Exists($directory)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($directory, '*.md') | Select-Object -First 64) {
+                $name = [IO.Path]::GetFileNameWithoutExtension($file)
+                if ($name.Length -le 64 -and $name -cmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$') {
+                    $null = $names.Add($name)
+                }
+            }
+        }
+    }
+    # Command handlers run detached from this module, so they carry the reader with them.
+    $read = ${function:Get-HarnessCustomCommandFile}
+    foreach ($name in $names) {
+        $description = $null
+        try {
+            $description = (& $read -Directory @($project, $user) -Name $name).Description
+        }
+        catch {
+            continue
+        }
+        if ($HarnessHost.Commands.Contains($name)) {
+            continue
+        }
+        $command = $name
+        # A prompt file never blocks an extension: an extension command loaded later takes the name.
+        $HarnessHost.Commands.AddYielding($name, {
+                param($context)
+                if ($context.UserInitiated -cne $true) {
+                    throw 'Custom commands require explicit user input.'
+                }
+                $directories = @((Join-Path (Get-HarnessOperationDirectory -State $context.State) '.agents/commands'), $user)
+                $file = & $read -Directory $directories -Name $command
+                if (-not $file) {
+                    throw "No /$command prompt file in .agents/commands or the user commands directory."
+                }
+                $arguments = [string]$context.Arguments
+                $prompt = $file.Body.Contains('$ARGUMENTS') ? $file.Body.Replace('$ARGUMENTS', $arguments) : ($file.Body + ($arguments ? "`n`n$arguments" : '')).Trim()
+                [pscustomobject]@{ Action = 'Send'; Prompt = $prompt; DisplayPrompt = "/$command $arguments".TrimEnd() }
+            }.GetNewClosure(), ($description ? $description : "Custom prompt command $name."), "/$name [arguments]")
+    }
 }

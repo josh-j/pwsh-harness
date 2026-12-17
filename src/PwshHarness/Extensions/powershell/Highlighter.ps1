@@ -14,8 +14,9 @@ function Get-PowerShellHighlightedLine {
     $tokens = [Management.Automation.PSParser]::Tokenize($Text, [ref]$errors)
     $offset = 0
     $colors = @{ Command = 'Cyan'; Keyword = 'Magenta'; String = 'Green'; Variable = 'Yellow'; Comment = 'BrightBlack'; Number = 'Blue' }
+    $newlines = [char[]]@(13, 10)
     foreach ($token in $tokens) {
-        $start = $token.StartColumn - 1
+        $start = $token.Start
         if ($start -lt $offset -or $start -ge $Text.Length) {
             continue
         }
@@ -27,10 +28,25 @@ function Get-PowerShellHighlightedLine {
         }
         $length = [Math]::Min($token.Length, $Text.Length - $start)
         $color = $colors.ContainsKey([string]$token.Type) ? $colors[[string]$token.Type] : 'Default'
-        $segments.Add([pscustomobject]@{
-                Text  = $Text.Substring($start, $length)
-                Color = $color
-            })
+        $slice = $Text.Substring($start, $length)
+        if ($color -cne 'Default' -and $slice.IndexOfAny($newlines) -ge 0) {
+            foreach ($part in [regex]::Split($slice, '(\r\n|\n|\r)')) {
+                if (-not $part) {
+                    continue
+                }
+                $isBreak = $part -ceq "`r`n" -or $part -ceq "`n" -or $part -ceq "`r"
+                $segments.Add([pscustomobject]@{
+                        Text  = $part
+                        Color = $isBreak ? 'Default' : $color
+                    })
+            }
+        }
+        else {
+            $segments.Add([pscustomobject]@{
+                    Text  = $slice
+                    Color = $color
+                })
+        }
         $offset = $start + $length
     }
     if ($offset -lt $Text.Length) {

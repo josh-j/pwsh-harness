@@ -14,6 +14,7 @@ class HarnessPreparedOperation : HarnessRecord {
     [Nullable[datetime]]$DeadlineUtc
     [object]$Risks
     [object]$Authorization
+    [bool]$AutoAuthorizable
 
     HarnessPreparedOperation([string]$id, [string]$kind, [string]$source, [string]$sourceHash, [string]$contextRoot, [object]$targets,
         [Collections.IDictionary]$capturedSettings, [object]$files, [object]$command, [Nullable[datetime]]$deadlineUtc, [object]$risks) {
@@ -29,5 +30,23 @@ class HarnessPreparedOperation : HarnessRecord {
         $this.DeadlineUtc = $deadlineUtc
         $this.Risks = $risks
         $this.Authorization = $null
+        $this.AutoAuthorizable = $kind -cin @('write', 'edit', 'rename', 'pwsh')
+    }
+
+    HarnessPreparedOperation([string]$id, [string]$kind, [string]$source, [string]$sourceHash, [string]$contextRoot, [object]$targets,
+        [Collections.IDictionary]$capturedSettings, [object]$files, [object]$command, [Nullable[datetime]]$deadlineUtc, [object]$risks, [bool]$autoAuthorizable) {
+        $this.Id = $id
+        $this.Kind = $kind
+        $this.Source = $source
+        $this.SourceHash = $sourceHash
+        $this.ContextRoot = $contextRoot
+        $this.Targets = $targets
+        $this.CapturedSettings = $capturedSettings
+        $this.Files = $files
+        $this.Command = $command
+        $this.DeadlineUtc = $deadlineUtc
+        $this.Risks = $risks
+        $this.Authorization = $null
+        $this.AutoAuthorizable = $autoAuthorizable
     }
 }

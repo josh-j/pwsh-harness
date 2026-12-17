@@ -6,6 +6,10 @@ function Set-EngineSessionSetting {
     Assert-EngineSessionIdle $Session
     $validated = $Store.Host.ConfigService.ValidateSetting($Name, $Value, $Session.Config, $Session.Config.ConfigPath)
     $updated = Copy-EngineSessionConfig -Store $Store -Config $Session.Config -Parameters @{ $Name = $validated.Value }
+    if ($Name -eq 'ContextPath') {
+        # Validation already resolved the native directory; the copy's second resolution would follow a later drive remap.
+        $updated.ContextPath = $validated.Value
+    }
     $previous = $null
     if ($Store.ConfigProfiles.TryGetValue($Session.Config, [ref]$previous)) {
         foreach ($key in $previous.Keys) {
@@ -30,8 +34,8 @@ function Set-EngineSessionSetting {
     Add-EngineTranscript -State $Session -Role notice -Text "Session setting updated: $Name." -Metadata @{ Setting = $Name }
 }
 function New-EngineSessionSetting {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Owner', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Session', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Owner', Justification = 'Captured by GetNewClosure() script method on the returned settings facade.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Session', Justification = 'Captured by GetNewClosure() script method on the returned settings facade.')]
     [CmdletBinding()]
     param([WeakReference]$Owner, $Session)
     $set = ${function:Set-EngineSessionSetting}
@@ -92,6 +96,9 @@ function New-EngineSession {
             StatusItems       = @{}
             Index             = $null
             ExampleDecision   = $null
+            # Typed /image attachments for the next prompt (Path and Image reference); /image clear sets OmitImages.
+            Images            = [Collections.Generic.List[object]]::new()
+            OmitImages        = $false
         }
     }
     $session | Add-Member NoteProperty Settings (New-EngineSessionSetting ([WeakReference]::new($Store)) $session)
@@ -250,11 +257,68 @@ function Get-EngineConversationArchive {
         throw 'No retained archive has that session id.'
     }
 }
+function Copy-EngineSession {
+    [CmdletBinding()]
+    param($Store, $Session, [int]$UpToRecordIndex = -1)
+    Assert-EngineSessionOwner $Store $Session
+    Assert-EngineSessionIdle $Session
+    $agent = Get-EngineAgentState $Store $Session
+    if ($agent.Lease) {
+        throw 'Finish or cancel the active agent run before forking.'
+    }
+    if ($UpToRecordIndex -lt -1) {
+        throw 'UpToRecordIndex must be -1 or a nonnegative transcript index.'
+    }
+    $count = $Session.Transcript.Count
+    $take = $UpToRecordIndex -lt 0 ? $count : [Math]::Min($UpToRecordIndex + 1, $count)
+    $config = Copy-EngineSessionConfig -Store $Store -Config $Session.Config
+    $config.Autonomy = 'Approve'
+    $forked = New-EngineSession -Store $Store -Config $config
+    $forked.Persist = [bool]$Session.Persist
+    $forked.Context.Path = $Session.Context.Path
+    $forked.Context.IncludeDiff = $Session.Context.IncludeDiff
+    $forked.Context.DiffMode = $Session.Context.DiffMode
+    $forked.Context.SuppressAutoFiles = $Session.Context.SuppressAutoFiles
+    foreach ($file in $Session.Context.IncludeFiles) {
+        $forked.Context.IncludeFiles.Add($file)
+    }
+    foreach ($file in $Session.Context.ExcludeFiles) {
+        $forked.Context.ExcludeFiles.Add($file)
+    }
+    for ($i = 0; $i -lt $take; $i++) {
+        $record = $Session.Transcript[$i]
+        $metadata = $record.PSObject.Properties['Metadata'] ? (Copy-EngineConfigValue $record.Metadata) : $null
+        $time = $record.PSObject.Properties['Time'] ? [string]$record.Time : ''
+        Add-EngineTranscript -State $forked -Role ([string]$record.Role) -Text ([string]$record.Text) -Metadata $metadata -Time $time
+        if ($record.Role -ceq 'user') {
+            $steering = $metadata -and ($metadata -is [Collections.IDictionary] ? $metadata['Steering'] : ($metadata.PSObject.Properties['Steering'] -and $metadata.Steering))
+            if (-not $steering) {
+                $forked.History.Add([string]$record.Text)
+                $forked.LastPrompt = [string]$record.Text
+            }
+        }
+        if ($record.Role -in @('assistant', 'agent-stop', 'request-failure') -and $metadata) {
+            $usage = $metadata -is [Collections.IDictionary] ? ($metadata.Contains('Usage') ? $metadata['Usage'] : ($metadata.Contains('Summary') -and $metadata['Summary'] ? $metadata['Summary'].Usage : $null)) :
+            ($metadata.PSObject.Properties['Usage'] ? $metadata.Usage : ($metadata.PSObject.Properties['Summary'] -and $metadata.Summary ? $metadata.Summary.Usage : $null))
+            if ($usage) {
+                Add-EngineUsage $forked.Usage (ConvertTo-EngineStoredUsage $Store $usage)
+            }
+        }
+    }
+    if ($forked.Transcript.Count) {
+        $script:RestoredTranscripts.AddOrUpdate($forked.Transcript[0], $forked.Transcript.Count)
+    }
+    $forked.Config.Autonomy = 'Approve'
+    Update-EngineAgentAuthority -Store $Store -Session $forked
+    $forked
+}
 function Initialize-EngineHostSession {
     [CmdletBinding()]
     param($Store)
     Add-EngineHostMethod -Store $Store -Endpoint $Store.Host -Methods @{
         NewSession              = ${function:New-EngineSession}
+        ForkSession             = ${function:Copy-EngineSession}
+        GetSessionCheckpoint    = ${function:Get-EngineSessionCheckpoint}
         EstimateTokens          = ${function:Get-EngineTokenEstimate}
         GetConversationSnapshot = ${function:Get-EngineConversationSnapshot}
         RestoreResult           = ${function:Restore-EngineResult}

@@ -1,5 +1,6 @@
 . (Join-Path $PSScriptRoot 'Discovery.ps1')
 $script:LiteralContextPaths = [Runtime.CompilerServices.ConditionalWeakTable[object, hashtable]]::new()
+$script:MentionNotes = [Runtime.CompilerServices.ConditionalWeakTable[object, string]]::new()
 function Get-GitContextContextLiteralPath {
     [CmdletBinding()]
     param($State)
@@ -9,6 +10,40 @@ function Get-GitContextContextLiteralPath {
         $script:LiteralContextPaths.Add($State, $paths)
     }
     $paths
+}
+function Test-GitContextSecretPath {
+    # Common secret files stay out of context listings and editor completion.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([string]$Path)
+    $Path -match '(?i)(^|/)(\.env[^/]*|credentials[^/]*|\.credentials-[^/]*|id_rsa|id_ed25519)$|\.(pfx|p12|pem|key)$'
+}
+function Get-GitContextMention {
+    # `@path` or `@"path with spaces"` at the start of the prompt or after whitespace, in order, without repeats.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Query)
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($match in [regex]::Matches($Query, '(?<!\S)@(?:"(?<quoted>[^"\r\n]+)"|(?<bare>[^\s"]+))')) {
+        $name = $match.Groups['quoted'].Success ? $match.Groups['quoted'].Value : $match.Groups['bare'].Value
+        if ($seen.Add($name)) {
+            $name
+        }
+    }
+}
+function Send-GitContextMentionNote {
+    # A refused mention is a short visible note, not a failure; an unchanged note is not repeated.
+    [CmdletBinding()]
+    param($State, [string[]]$Note)
+    $text = $Note.Count ? 'Not added to context: ' + ($Note -join '; ') + '.' : ''
+    $last = ''
+    if ($script:MentionNotes.TryGetValue($State, [ref]$last)) {
+        $null = $script:MentionNotes.Remove($State)
+    }
+    $script:MentionNotes.Add($State, $text)
+    if ($text -and $last -cne $text -and $State.SessionId) {
+        $script:Harness.Events.Notify($State.SessionId, 'ContextMention', $text)
+    }
 }
 function Get-GitContextFileTree {
     [CmdletBinding()]
@@ -160,8 +195,7 @@ function Get-GitContextGitContext {
         }
         $files = @($tracked -split "`0" |
                 Where-Object {
-                    $_ -and
-                    $_ -notmatch '(?i)(^|/)(\.env[^/]*|credentials[^/]*|\.credentials-[^/]*|id_rsa|id_ed25519)$|\.(pfx|p12|pem|key)$'
+                    $_ -and -not (Test-GitContextSecretPath $_)
                 })
         $files = @(Select-HarnessUniquePath $files)
         if ($Request.IncludeDiff) {
@@ -342,10 +376,79 @@ function Get-GitContextGitContext {
             }
         }
     }
-    $exclusions = @(foreach ($pattern in @($Request.ExcludeFiles) + @(Get-GitContextAgentsIgnore $root)) {
-            $pattern = ConvertTo-HarnessContextPattern $root $pattern
-            @{ Pattern = $pattern; Matcher = (New-HarnessContextPathPattern -Pattern $pattern -Root $root -LiteralPaths $literalPaths) }
+    $newExclusion = {
+        param($Pattern)
+        $Pattern = ConvertTo-HarnessContextPattern $root $Pattern
+        @{ Pattern = $Pattern; Matcher = (New-HarnessContextPathPattern -Pattern $Pattern -Root $root -LiteralPaths $literalPaths) }
+    }
+    $hiddenByPolicy = @(foreach ($pattern in @(Get-GitContextAgentsIgnore $root)) {
+            & $newExclusion $pattern
         })
+    $exclusions = @(foreach ($pattern in @($Request.ExcludeFiles)) {
+            & $newExclusion $pattern
+        }) + $hiddenByPolicy
+    # @path mentions are this turn's explicit selections, held to every /add refusal; like /add, an explicit mention overrides .agentsignore.
+    $mentioned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $mentionNotes = [Collections.Generic.List[string]]::new()
+    $mentionImages = [Collections.Generic.List[object]]::new()
+    $tracked = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::FromComparison($comparison))
+    foreach ($file in $files) {
+        $tracked[$file] = $file
+    }
+    foreach ($mention in @(Get-GitContextMention $query | Select-Object -First 16)) {
+        $reason = ''
+        $match = ''
+        foreach ($candidate in @($mention, $mention.TrimEnd(',', '.', ';', ':', '!', '?', ')', ']') | Select-Object -Unique)) {
+            if (-not $candidate) {
+                continue
+            }
+            $relative = ConvertTo-HarnessSlashPath ([IO.Path]::GetRelativePath($root, [IO.Path]::GetFullPath($candidate, $root)))
+            if ([IO.Path]::IsPathRooted($relative) -or $relative -eq '..' -or $relative.StartsWith('../')) {
+                $reason = $reason ? $reason : 'is outside the project root'
+            }
+            elseif ($tracked.TryGetValue($relative, [ref]$match)) {
+                $reason = ''
+                break
+            }
+            else {
+                $reason = $reason ? $reason : ([IO.Directory]::Exists([IO.Path]::Combine($root, $relative)) ? 'is a directory (use /add)' : ([IO.File]::Exists([IO.Path]::Combine($root, $relative)) ? 'is ignored, protected or secret' : 'was not found'))
+            }
+        }
+        $header = [byte[]]::new(12)
+        if (-not $reason) {
+            if (Test-HarnessLinkItem ([IO.FileInfo]::new([IO.Path]::Combine($root, $match)))) {
+                $reason = 'is a link'
+            }
+            else {
+                $stream = [IO.File]::OpenRead([IO.Path]::Combine($root, $match))
+                try {
+                    # Zero padding of a shorter file matches no image signature.
+                    $null = $stream.ReadAtLeast($header, 12, $false)
+                }
+                finally {
+                    $stream.Dispose()
+                }
+                if (-not (Get-HarnessImageMediaType $header) -and [IO.FileInfo]::new([IO.Path]::Combine($root, $match)).Length -gt $Request.Config.ContextMaxFileBytes) {
+                    $reason = 'exceeds ContextMaxFileBytes'
+                }
+            }
+        }
+        if ($reason) {
+            $mentionNotes.Add("@$mention $reason")
+        }
+        elseif (Get-HarnessImageMediaType $header) {
+            # An image file attaches to the prompt instead of entering context as text; the host applies the image limits.
+            $mentionImages.Add([pscustomobject]@{ Name = $match; Content = [IO.Path]::Combine($root, $match); Priority = 20; Kind = 'Image'; Stability = 'Volatile' })
+            $selected.Remove($match)
+        }
+        else {
+            $null = $mentioned.Add($match)
+            if (-not $stableFiles.Contains($match)) {
+                $selected[$match] = 20
+            }
+        }
+    }
+    Send-GitContextMentionNote -State $Request.State -Note $mentionNotes.ToArray()
     $included = [Collections.Generic.List[string]]::new()
     foreach ($file in @($selected.psbase.Keys | Sort-Object)) {
         $excluded = $false
@@ -354,7 +457,7 @@ function Get-GitContextGitContext {
                 $excluded = $true; break
             }
         }
-        $explicit = $false
+        $explicit = $mentioned.Contains($file)
         foreach ($include in $includePatterns) {
             if ($file.Equals($include, $comparison)) {
                 $explicit = $true; break
@@ -439,6 +542,7 @@ function Get-GitContextGitContext {
                 }
             })
     }
+    $items.AddRange($mentionImages)
     if ($Request.IncludeDiff -and $isRepository) {
         $items.Add([pscustomobject]@{
                 Name      = 'Git diff'

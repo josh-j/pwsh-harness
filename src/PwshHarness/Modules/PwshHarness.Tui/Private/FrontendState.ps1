@@ -9,7 +9,8 @@ function Get-TuiFrontendErrorMessage {
     }
     $message = $exception.Message
     if ($exception.Data['UserMessage'] -is [string]) {
-        return $exception.Data['UserMessage']
+        # The engine's message is frontend-neutral; the key that resumes a run is this frontend's.
+        return $exception.Data['UserMessage'] + ($exception.Data['Resumable'] -eq $true ? ' Press Enter to resume.' : '')
     }
     if ($message -match "property .*cannot be found|expression after '&'|TUI render|Renderer returned") {
         return 'Agent stopped: internal error in the harness. Details: F12 (/logs). You can retry with Enter.'
@@ -116,6 +117,11 @@ function Set-TuiViewSnapshot {
                     }
                 }
             }
+            $images = @(Get-TuiDisplayValue (Get-TuiDisplayValue $record Metadata $null) Images @())
+            if ($record.Role -eq 'user' -and $images.Count) {
+                # Attached images show as labels; their bytes are never rendered.
+                $display = [pscustomobject]@{ Role = 'user'; Text = (@($display.Text) + @($images | ForEach-Object { Get-HarnessImageLabel $_ })) -join "`n" }
+            }
             $View.SessionView.Records.Add($display)
             $previousRecord = $record
         }
@@ -145,10 +151,21 @@ function Set-TuiViewSnapshot {
         }
     }
     $View.Editor.History.Clear()
+    foreach ($item in $View.Editor.PersistedHistory) {
+        if ($item -and (-not $View.Editor.History.Count -or $View.Editor.History[$View.Editor.History.Count - 1] -cne $item)) {
+            $View.Editor.History.Add($item)
+        }
+    }
     foreach ($item in $Snapshot.History) {
-        $View.Editor.History.Add($item)
+        if ($item -and (-not $View.Editor.History.Count -or $View.Editor.History[$View.Editor.History.Count - 1] -cne $item)) {
+            $View.Editor.History.Add($item)
+        }
+    }
+    while ($View.Editor.History.Count -gt 500) {
+        $View.Editor.History.RemoveAt(0)
     }
     $View.Editor.HistoryIndex = $View.Editor.History.Count
+    $View.Editor.SavedDraft = $null
     $bar = $View.StatusBar
     Set-TuiAgentView $View $Snapshot.Agent
     if (-not $Snapshot.Agent.HasRun) {
@@ -160,6 +177,8 @@ function Set-TuiViewSnapshot {
         $bar.Steps = Format-TuiRunCost (Get-TuiDisplayValue -Value $usage -Name Cost -Default $null) ([long](Get-TuiDisplayValue -Value $usage -Name InputTokens -Default 0) + [long](Get-TuiDisplayValue -Value $usage -Name OutputTokens -Default 0))
     }
     $bar.Inline = $Snapshot.Config.'Tui.Inline'
+    $bar.Mouse = [bool](Get-TuiDisplayValue -Value $Snapshot.Config -Name 'Tui.Mouse' -Default $false)
+    $bar.CodeGutter = [bool](Get-TuiDisplayValue -Value $Snapshot.Config -Name 'Tui.CodeGutter' -Default $true)
     $bar.ContinueAfterAction = $Snapshot.Config.'Tui.ContinueAfterAction'
     $bar.ReviewOnEmptyEnter = $Snapshot.Config.'Tui.ReviewOnEmptyEnter'
     $bar.ToolPreviewLines = $Snapshot.Config.'Tui.ToolPreviewLines'
@@ -195,14 +214,19 @@ function Set-TuiViewSnapshot {
     $bar.Model = $Snapshot.Config.Model
     $bar.Behavior = $Snapshot.Config.Behavior
     $bar.Ascii = $Snapshot.Config.'Tui.Ascii'
-    if ($Snapshot.LastResult -and $Snapshot.LastResult.PSObject.Properties['InputBudget']) {
-        $bar.Tokens = $Snapshot.LastResult.InputBudget.EstimatedTokens
+    $lastBudget = $Snapshot.LastResult -and (Test-TuiRecordProperty $Snapshot.LastResult 'InputBudget') ? $Snapshot.LastResult.InputBudget : $null
+    if ($lastBudget) {
+        $bar.Tokens = $lastBudget.EstimatedTokens
     }
     elseif ($bar.Tokens -eq 0) {
         $bar.Tokens = [Math]::Ceiling((((@($Snapshot.Transcript | ForEach-Object { $_.Text }) -join '')).Length + $Snapshot.Context.Text.Length) / 4)
     }
     $bar.Budget = $Snapshot.Config.InputTokenBudget
-    if ($Snapshot.Config.ContextWindowTokens -gt 0) {
+    if ($lastBudget -and $lastBudget.Limit -gt 0) {
+        # The last request's own limit: an agent run's budget, not the chat budget, after an agent turn.
+        $bar.Budget = $lastBudget.Limit
+    }
+    elseif ($Snapshot.Config.ContextWindowTokens -gt 0) {
         $bar.Budget = [Math]::Min($bar.Budget, $Snapshot.Config.ContextWindowTokens - $Snapshot.Config.MaxTokens)
     }
     elseif ($Snapshot.Profile) {
@@ -222,7 +246,143 @@ function Set-TuiViewSnapshot {
             }) + ($project.Included.Count -gt 0 ? " files:$($project.Included.Count)" : '')
     }
     $bar.StatusItems = @{} + $Snapshot.Context.StatusItems
+    $pending = @(Get-TuiDisplayValue $Snapshot.Context Images @())
+    if ($pending.Count) {
+        # /image attachments wait in the status line until the next prompt is sent.
+        $bar.StatusItems['images'] = 'next prompt: ' + (@($pending | ForEach-Object { Get-HarnessImageLabel (Get-TuiDisplayValue $_ Image) }) -join ' ')
+    }
     $bar.StatusItems['Execution'] = $Snapshot.Config['Run.Sandbox'] -ceq 'Workspace' ? 'sandbox:workspace(requested)' : 'shell:account'
     $bar.StatusText = ($bar.StatusItems.Values -join ' ')
     $View.Dirty = $true
+}
+function Get-TuiHistoryFilePath {
+    [CmdletBinding()]
+    param($Session)
+    $config = Get-TuiDisplayValue -Value $Session -Name Config -Default $null
+    $dataDir = [string](Get-TuiDisplayValue -Value $config -Name DataDirectory -Default '')
+    if (-not $dataDir) {
+        return ''
+    }
+    Join-Path $dataDir 'history.txt'
+}
+function ConvertTo-TuiRedactedHistoryEntry {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Text, $HarnessHost = $null, $Session = $null)
+    $clean = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+    if ($HarnessHost -and (Test-TuiRecordProperty $HarnessHost 'OperationControl') -and $HarnessHost.OperationControl -and $Session) {
+        try {
+            $clean = $HarnessHost.OperationControl.ProtectText($Session, $clean, $false, $false)
+        }
+        catch {
+            Write-Verbose "History redaction fell back to baseline patterns: $_"
+        }
+    }
+    $clean = Protect-HarnessText -Text $clean -IncludeLabelled
+    $clean = [regex]::Replace($clean, '\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})\b', '[REDACTED]')
+    $clean
+}
+function Import-TuiHistory {
+    [CmdletBinding()]
+    param($View, $Session)
+    if ($View.Editor.HistoryLoaded -or -not $Session -or -not (Get-TuiDisplayValue -Value $Session -Name Persist -Default $false)) {
+        return
+    }
+    $View.Editor.HistoryLoaded = $true
+    $path = Get-TuiHistoryFilePath -Session $Session
+    if (-not $path -or -not [IO.File]::Exists($path)) {
+        return
+    }
+    try {
+        if (Test-HarnessLinkItem -Item ([IO.FileInfo]::new($path))) {
+            return
+        }
+        $content = (Read-HarnessTextFile -Path $path -MaximumBytes 1048576 -NoHardLinks).Text
+        $entries = [Collections.Generic.List[string]]::new()
+        foreach ($line in ($content -split '\r?\n')) {
+            if (-not $line) {
+                continue
+            }
+            $value = $line
+            if ($line.StartsWith('{"v":1,"t":', [StringComparison]::Ordinal)) {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                    if ($parsed -and $parsed.PSObject.Properties['t'] -and $parsed.t -is [string]) {
+                        $value = $parsed.t
+                    }
+                }
+                catch {
+                    Write-Verbose 'Malformed multiline history entry; kept as literal line.'
+                }
+            }
+            if ($value -and (-not $entries.Count -or $entries[$entries.Count - 1] -cne $value)) {
+                $entries.Add($value)
+            }
+        }
+        while ($entries.Count -gt 500) {
+            $entries.RemoveAt(0)
+        }
+        $View.Editor.PersistedHistory.Clear()
+        foreach ($entry in $entries) {
+            $View.Editor.PersistedHistory.Add($entry)
+        }
+        $existing = @($View.Editor.History.ToArray())
+        $View.Editor.History.Clear()
+        foreach ($entry in $View.Editor.PersistedHistory) {
+            if (-not $View.Editor.History.Count -or $View.Editor.History[$View.Editor.History.Count - 1] -cne $entry) {
+                $View.Editor.History.Add($entry)
+            }
+        }
+        foreach ($entry in $existing) {
+            if ($entry -and (-not $View.Editor.History.Count -or $View.Editor.History[$View.Editor.History.Count - 1] -cne $entry)) {
+                $View.Editor.History.Add($entry)
+            }
+        }
+        while ($View.Editor.History.Count -gt 500) {
+            $View.Editor.History.RemoveAt(0)
+        }
+        $View.Editor.HistoryIndex = $View.Editor.History.Count
+    }
+    catch {
+        Write-Verbose "Could not load TUI history: $_"
+    }
+}
+function Save-TuiHistory {
+    [CmdletBinding()]
+    param($HarnessHost, $Session, $View, [string]$Entry)
+    if (-not $Session -or -not (Get-TuiDisplayValue -Value $Session -Name Persist -Default $false)) {
+        return
+    }
+    $trimmed = $Entry.Trim()
+    if (-not $trimmed -or $trimmed -in @('/quit', '/exit')) {
+        return
+    }
+    $path = Get-TuiHistoryFilePath -Session $Session
+    if (-not $path) {
+        return
+    }
+    $redacted = ConvertTo-TuiRedactedHistoryEntry -Text $Entry -HarnessHost $HarnessHost -Session $Session
+    if (-not $redacted.Trim()) {
+        return
+    }
+    if (-not $View.Editor.PersistedHistory.Count -or $View.Editor.PersistedHistory[$View.Editor.PersistedHistory.Count - 1] -cne $redacted) {
+        $View.Editor.PersistedHistory.Add($redacted)
+    }
+    while ($View.Editor.PersistedHistory.Count -gt 500) {
+        $View.Editor.PersistedHistory.RemoveAt(0)
+    }
+    try {
+        $encoded = @(foreach ($item in $View.Editor.PersistedHistory) {
+                if ($item.Contains("`n") -or $item.StartsWith('{"v":1,"t":', [StringComparison]::Ordinal)) {
+                    [ordered]@{ v = 1; t = $item } | ConvertTo-Json -Compress
+                }
+                else {
+                    $item
+                }
+            })
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($encoded -join "`n") + "`n")
+        Write-HarnessAtomicFile -Path $path -Bytes $bytes -Private
+    }
+    catch {
+        Write-Verbose "Could not save TUI history: $_"
+    }
 }

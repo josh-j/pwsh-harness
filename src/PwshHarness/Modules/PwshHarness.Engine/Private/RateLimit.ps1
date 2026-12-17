@@ -1,6 +1,6 @@
 #Requires -Version 7.6
 function New-EngineRateWindow {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Clock', Justification = 'Handler signature: the engine passes this argument to every handler of this kind.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Clock', Justification = 'Captured by GetNewClosure() scriptblock on the returned rate window.')]
     [CmdletBinding()]
     param($Clock)
     @{ Entries = [Collections.Generic.List[object]]::new(); Clock = { ($Clock ? [DateTimeOffset]$Clock.Now() : [DateTimeOffset]::UtcNow).ToUnixTimeMilliseconds() }.GetNewClosure(); Wait = $null }
@@ -129,7 +129,7 @@ function Invoke-EngineLimitedProvider {
         $Turn.RateLimitTokens += Get-EngineTokenEstimate -Store $Turn.Store -Text ($request.AgentTools | ConvertTo-Json -Depth 30 -Compress) -Config $request.Config
     }
     $scope = @{ Entry = (Add-EngineRateReservation $Turn $Turn.RateLimitTokens); Attempts = 0 }
-    $reserve = ${function:Add-EngineRateReservation}; $settle = ${function:Set-EngineRateUsage}; $estimate = ${function:Get-EngineTokenEstimate}
+    $reserve = ${function:Add-EngineRateReservation}; $settle = ${function:Set-EngineRateUsage}; $estimate = ${function:Get-EngineWireTokenEstimate}
     $request | Add-Member NoteProperty BeforeRequest {
         param([string]$WireBody, $PreviousUsage)
         if ($original) {
@@ -138,7 +138,7 @@ function Invoke-EngineLimitedProvider {
         if ($scope.Attempts) {
             & $settle $scope.Entry $PreviousUsage
         }
-        $Turn.RateLimitTokens = (& $estimate $Turn.Store $WireBody $request.Config) + [long]$request.Config.MaxTokens
+        $Turn.RateLimitTokens = (& $estimate $Turn.Store $request $WireBody) + [long]$request.Config.MaxTokens
         $scope.Entry = & $reserve $Turn $Turn.RateLimitTokens ($scope.Attempts ? $null : $scope.Entry)
         $scope.Attempts++
     }.GetNewClosure() -Force

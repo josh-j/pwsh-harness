@@ -1,6 +1,7 @@
 #Requires -Version 7.6
 Set-StrictMode -Version Latest
-$script:FrozenValues = @{}
+$script:FrozenValues = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+$script:FrozenValueLimit = 256
 Set-Variable -Name HarnessApiVersion -Value '1.0' -Option Constant
 # The data contracts are PowerShell classes. Callers in other modules and extensions name them through type accelerators,
 # so the types are process-wide singletons: loaded once per distinct source and kept when this module is removed, which keeps
@@ -21,7 +22,8 @@ foreach ($typeName in $exportedTypes) {
 }
 $typeVersion = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sources.ToArray()))
 $loaded = $accelerators::Get['HarnessRecord']
-$script:HarnessScriptBlocks = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$script:HarnessScriptBlocks = [Collections.Specialized.OrderedDictionary]::new(($IsWindows ? [StringComparer]::OrdinalIgnoreCase : [StringComparer]::Ordinal))
+$script:HarnessScriptBlockLimit = 512
 . (Join-Path $PSScriptRoot 'Public/Get-HarnessScriptBlock.ps1')
 if (-not $loaded -or $loaded.GetField('SourceVersion')?.GetValue($null) -cne $typeVersion) {
     foreach ($typeName in $exportedTypes) {
@@ -50,7 +52,7 @@ Export-ModuleMember -Function @(
     'ConvertTo-HarnessContextPattern', 'New-HarnessContextPathPattern',
     'Select-HarnessUniquePath',
     'Get-HarnessTextExcerpt', 'Get-HarnessScriptBlock', 'Invoke-HarnessService', 'Get-HarnessOperationDirectory', 'Get-HarnessRunSetting', 'New-HarnessPathTable', 'Invoke-HarnessCheckpoint',
-    'Resolve-HarnessFileSystemPath', 'Get-HarnessPathSnapshot', 'Test-HarnessLinkItem', 'Get-HarnessSha256', 'Get-HarnessPathComparison', 'ConvertTo-HarnessSlashPath', 'Read-HarnessFileByte', 'Read-HarnessTextFile', 'ConvertTo-HarnessFileText', 'Write-HarnessAtomicFile', 'Invoke-HarnessFileRetry', 'Protect-HarnessPrivateItem'
+    'Resolve-HarnessFileSystemPath', 'Get-HarnessPathSnapshot', 'Test-HarnessLinkItem', 'Get-HarnessSha256', 'Get-HarnessPathComparison', 'ConvertTo-HarnessSlashPath', 'ConvertTo-HarnessDecimal', 'Read-HarnessFileByte', 'Read-HarnessImageFile', 'Get-HarnessImageMediaType', 'New-HarnessImageReference', 'Get-HarnessImageLabel', 'Read-HarnessTextFile', 'ConvertTo-HarnessFileText', 'Write-HarnessAtomicFile', 'Invoke-HarnessFileRetry', 'Protect-HarnessPrivateItem'
     'ConvertTo-HarnessSafeText', 'Get-HarnessSecretPattern', 'Get-HarnessSecretSuffixLength', 'Protect-HarnessText', 'Test-HarnessSecretName'
     'New-HarnessUsage', 'Get-HarnessUsageCounter', 'New-HarnessNativeBatch',
     'Get-HarnessCredentialOrigin', 'New-HarnessToolCall', 'Assert-HarnessToolCall',
@@ -59,6 +61,7 @@ Export-ModuleMember -Function @(
     'New-HarnessAgentRunSummary', 'Assert-HarnessAgentRunSummary',
     'New-HarnessPreparedOperation', 'Assert-HarnessPreparedOperation',
     'Get-HarnessFencedBlock',
+    'Assert-HarnessContract',
     'New-HarnessChunk', 'Assert-HarnessChunk',
     'New-HarnessFixResult',
     'Assert-HarnessFixResult',

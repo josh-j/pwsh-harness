@@ -35,11 +35,68 @@ function Test-HarnessCredentialAcl {
     $rules[0].AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
     $rules[0].FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl
 }
+$script:HarnessCredentialUnixUid = $null
+function Get-HarnessCredentialUnixUid {
+    [CmdletBinding()]
+    param()
+    if ($null -ne $script:HarnessCredentialUnixUid) {
+        return $script:HarnessCredentialUnixUid
+    }
+    $uid = $null
+    if ([IO.File]::Exists('/proc/self/status')) {
+        $match = [regex]::Match([IO.File]::ReadAllText('/proc/self/status'), '(?m)^Uid:\s+\d+\s+(?<euid>\d+)\b')
+        $parsed = 0L
+        if ($match.Success -and [long]::TryParse($match.Groups['euid'].Value, [ref]$parsed)) {
+            $uid = $parsed
+        }
+    }
+    if ($null -eq $uid) {
+        $idCommand = Get-Command -Name id -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+        if ($idCommand) {
+            $raw = (& $idCommand.Source -u 2>$null | Out-String).Trim()
+            $parsed = 0L
+            if ($LASTEXITCODE -eq 0 -and [long]::TryParse($raw, [ref]$parsed)) {
+                $uid = $parsed
+            }
+        }
+    }
+    $script:HarnessCredentialUnixUid = $uid
+    $uid
+}
+function Test-HarnessCredentialOwnerMatch {
+    [CmdletBinding()]
+    param([Nullable[long]]$FileUid, [Nullable[long]]$CurrentUid, [string]$FileUser, [string]$CurrentUser)
+    if ($null -ne $FileUid -and $null -ne $CurrentUid) {
+        return ($FileUid -eq $CurrentUid)
+    }
+    if (-not $FileUser -or -not $CurrentUser) {
+        return $false
+    }
+    if ($FileUser -ceq $CurrentUser) {
+        return $true
+    }
+    if ($FileUser.Contains('\') -or $FileUser.Contains('@') -or $CurrentUser.Contains('\') -or $CurrentUser.Contains('@')) {
+        $ownerLeaf = ($FileUser -replace '^.*\\', '') -replace '@.*$', ''
+        $currentLeaf = ($CurrentUser -replace '^.*\\', '') -replace '@.*$', ''
+        return ([bool]$ownerLeaf -and ($ownerLeaf -ceq $currentLeaf))
+    }
+    $false
+}
 function Test-HarnessCredentialOwner {
     [CmdletBinding()]
     param([string]$Path)
-    # PowerShell's Unix provider obtains the owner from stat/getpwuid, not environment variables.
-    (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).User -ceq [Environment]::UserName
+    # Prefer numeric UID comparison from UnixStat so container UIDs without /etc/passwd entries
+    # and domain-qualified accounts (DOMAIN\user, user@realm) still verify exact owner identity.
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $stat = $item.PSObject.Properties['UnixStat'] ? $item.UnixStat : $null
+    $fileUid = if ($stat -and $null -ne $stat.PSObject.Properties['UserId'] -and $null -ne $stat.UserId) {
+        [long]$stat.UserId
+    }
+    else {
+        $null
+    }
+    $currentUid = Get-HarnessCredentialUnixUid
+    Test-HarnessCredentialOwnerMatch -FileUid $fileUid -CurrentUid $currentUid -FileUser ([string]$item.User) -CurrentUser ([string][Environment]::UserName)
 }
 function Protect-HarnessSavedKey {
     [CmdletBinding()]

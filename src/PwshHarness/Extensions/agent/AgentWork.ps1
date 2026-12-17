@@ -1,15 +1,88 @@
 #Requires -Version 7.6
 $script:PackRunPlans = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
 $script:PackRunFindings = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
-# Files read by the sub-agent that is running now; sub-agents run one at a time.
-$script:PackDelegateReads = $null
 # Parsed symbols by physical path, reused while a file's size and write time are unchanged and not racily recent.
 $script:PackSymbolCache = [Collections.Generic.Dictionary[string, object]]::new()
+$script:PackCodeIntelligenceServices = @{
+    Outline     = 'source.outline'
+    Symbols     = 'source.symbols'
+    Rename      = 'source.rename'
+    Review      = 'source.review'
+    Format      = 'source.format'
+    Diagnostics = 'source.diagnostics'
+}
+function Test-AgentCodeIntelligenceCapability {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Capability, [string]$Path = '')
+    if ($script:Harness -and $script:Harness.PSObject.Properties['CodeIntelligence'] -and $script:Harness.CodeIntelligence) {
+        if ($Path) {
+            if (@($script:Harness.CodeIntelligence.Resolve($Path, $Capability)).Count -gt 0) {
+                return $true
+            }
+        }
+        elseif (@($script:Harness.CodeIntelligence.List() | Where-Object { $Capability -cin @($_.Capabilities) }).Count -gt 0) {
+            return $true
+        }
+    }
+    $service = $script:PackCodeIntelligenceServices[$Capability]
+    if ($service -and $script:Harness -and $script:Harness.Services.Contains($service)) {
+        if (-not $Path) {
+            return $true
+        }
+        $extensions = $Capability -cin @('Outline', 'Symbols') ? @('.ps1', '.psm1') : @('.ps1', '.psm1', '.psd1')
+        return [IO.Path]::GetExtension($Path) -in $extensions
+    }
+    $false
+}
+function Invoke-AgentCodeIntelligence {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Capability, [object[]]$Arguments = @(), [switch]$Required)
+    if ($script:Harness -and $script:Harness.PSObject.Properties['CodeIntelligence'] -and $script:Harness.CodeIntelligence) {
+        if (@($script:Harness.CodeIntelligence.Resolve($Path, $Capability)).Count -gt 0) {
+            $result = $script:Harness.CodeIntelligence.Invoke($Path, $Capability, $Arguments)
+            if ($null -ne $result) {
+                return $result
+            }
+        }
+    }
+    $service = $script:PackCodeIntelligenceServices[$Capability]
+    if ($service) {
+        return Invoke-HarnessService -Harness $script:Harness -Name $service -Arguments $Arguments -Required:$Required
+    }
+    if ($Required) {
+        throw "No CodeIntelligence handler registered for capability '$Capability'."
+    }
+}
+function Get-AgentCodeIntelligenceExtension {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string]$Capability)
+    $found = [Collections.Generic.List[string]]::new()
+    if ($script:Harness -and $script:Harness.PSObject.Properties['CodeIntelligence'] -and $script:Harness.CodeIntelligence) {
+        foreach ($entry in @($script:Harness.CodeIntelligence.List() | Where-Object { $Capability -cin @($_.Capabilities) })) {
+            foreach ($language in @($entry.Languages)) {
+                if ($language -is [string] -and $language.StartsWith('.', [StringComparison]::Ordinal) -and $language -notin $found) {
+                    $found.Add($language)
+                }
+            }
+        }
+    }
+    $service = $script:PackCodeIntelligenceServices[$Capability]
+    if ($service -and $script:Harness -and $script:Harness.Services.Contains($service)) {
+        foreach ($ext in ($Capability -cin @('Outline', 'Symbols') ? @('.ps1', '.psm1') : @('.ps1', '.psm1', '.psd1'))) {
+            if ($ext -notin $found) {
+                $found.Add($ext)
+            }
+        }
+    }
+    $found.ToArray()
+}
 function Get-AgentWorkSchema {
     [CmdletBinding()]
     param()
-    $services = @{ find_symbol = 'source.symbols'; check_file = 'source.review'; rename_symbol = 'source.rename'; view_file_outline = 'source.outline'; view_code_item = 'source.outline' }
-    $script:PackWorkSchemas | Where-Object { -not $services.ContainsKey($_.Name) -or $script:Harness.Services.Contains($services[$_.Name]) }
+    $capabilities = @{ find_symbol = 'Symbols'; check_file = 'Review'; rename_symbol = 'Rename'; view_file_outline = 'Outline'; view_code_item = 'Outline' }
+    $script:PackWorkSchemas | Where-Object { -not $capabilities.ContainsKey($_.Name) -or (Test-AgentCodeIntelligenceCapability -Capability $capabilities[$_.Name]) }
 }
 function Get-AgentRunObservation {
     [CmdletBinding()]
@@ -24,6 +97,9 @@ function Get-AgentRunObservation {
         $observed = @{ Root = $Root; SessionId = [string]$Context.State.SessionId; Hashes = [Collections.Generic.Dictionary[string, object]]::new($comparer); Changed = [Collections.Generic.Dictionary[string, object]]::new($comparer) }
         $observed.Inspected = [Collections.Generic.HashSet[string]]::new($comparer); $observed.Gaps = [Collections.Generic.List[object]]::new()
         $observed.Shown = [Collections.Generic.HashSet[string]]::new($comparer)
+        $observed.DelegateFrames = [Collections.Generic.List[object]]::new()
+        $observed.DelegateByKey = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+        $observed.DelegateLock = [object]::new()
         $script:PackToolObservations.Add($Context.AgentLease, $observed)
     }
     if ($observed.Root -cne $Root -or $observed.SessionId -cne [string]$Context.State.SessionId) {
@@ -36,8 +112,28 @@ function Add-AgentInspected {
     [CmdletBinding()]
     param($Context, $Observed, [string]$Physical)
     $null = $Observed.Inspected.Add($Physical)
-    if ($Context.PSObject.Properties['Delegated'] -and $null -ne $script:PackDelegateReads) {
-        $null = $script:PackDelegateReads.Add($Physical)
+    if ($Context.PSObject.Properties['Delegated']) {
+        $target = $null
+        if ($Context.PSObject.Properties['DelegateReads'] -and $Context.DelegateReads -is [Collections.Generic.ISet[string]]) {
+            $target = $Context.DelegateReads
+        }
+        elseif ($Context.PSObject.Properties['DelegateId'] -and $Context.DelegateId -and $Observed.ContainsKey('DelegateByKey')) {
+            $null = $Observed.DelegateByKey.TryGetValue([string]$Context.DelegateId, [ref]$target)
+        }
+        elseif ($Observed.ContainsKey('DelegateFrames')) {
+            [Threading.Monitor]::Enter($Observed.DelegateLock)
+            try {
+                if ($Observed.DelegateFrames.Count -gt 0) {
+                    $target = $Observed.DelegateFrames[$Observed.DelegateFrames.Count - 1]
+                }
+            }
+            finally {
+                [Threading.Monitor]::Exit($Observed.DelegateLock)
+            }
+        }
+        if ($null -ne $target) {
+            $null = $target.Add($Physical)
+        }
     }
 }
 function ConvertTo-AgentRunPlan {
@@ -86,7 +182,7 @@ function Invoke-AgentCodeNavigation {
     $relative = [IO.Path]::IsPathRooted($path) ? (Resolve-AgentPresentedPath $Context $path) : $path
     $physical = Resolve-AgentToolPath -State $state -Root $root -Path $relative -Context $Context
     $file = Read-HarnessTextFile $physical $state.Config.'Agent.MaxFileBytes' -NoHardLinks
-    $outline = Invoke-HarnessService -Harness $script:Harness -Name 'source.outline' -Arguments @($physical, $file.Text)
+    $outline = Invoke-AgentCodeIntelligence -Path $physical -Capability Outline -Arguments @($physical, $file.Text)
     if (-not $outline) {
         throw 'No code outline is available for this file type; use view_file.'
     }
@@ -147,7 +243,7 @@ function Find-AgentSymbol {
     $maxFile = $state.Config.'Agent.MaxFileBytes'
     foreach ($name in @(Get-AgentWorkspaceListing -State $state -Root $root -Context $Context -Scope $scope)) {
         $Context.CancellationToken.ThrowIfCancellationRequested()
-        if ([IO.Path]::GetExtension($name) -notin @('.ps1', '.psm1')) {
+        if (-not (Test-AgentCodeIntelligenceCapability -Capability Symbols -Path $name)) {
             continue
         }
         try {
@@ -162,7 +258,10 @@ function Find-AgentSymbol {
             $files++; $bytes += $info.Length
             $cached = $null
             if (-not ($script:PackSymbolCache.TryGetValue($path, [ref]$cached) -and $cached.Length -eq $info.Length -and $cached.Ticks -eq $info.LastWriteTimeUtc.Ticks -and $info.LastWriteTimeUtc -lt $cached.Seen.AddSeconds(-2))) {
-                $symbols = Invoke-HarnessService -Harness $script:Harness -Name 'source.symbols' -Arguments @($path, (Read-HarnessTextFile $path $maxFile -NoHardLinks).Text)
+                $symbols = Invoke-AgentCodeIntelligence -Path $path -Capability Symbols -Arguments @($path, (Read-HarnessTextFile $path $maxFile -NoHardLinks).Text)
+                if ($null -eq $symbols) {
+                    continue
+                }
                 if ($script:PackSymbolCache.Count -ge 4096) {
                     $script:PackSymbolCache.Clear()
                 }
@@ -222,6 +321,10 @@ function Invoke-AgentExplore {
     if ($paths.Count -lt 1 -or $paths.Count -gt 12 -or @($paths | Where-Object { $_ -isnot [string] -or -not $_.Trim() -or $_.Length -gt 300 }).Count) {
         throw 'Paths needs 1-12 workspace files or directories for the sub-agent to investigate; put line ranges or hunks in Task.'
     }
+    $evidence = @($Call.Arguments.Evidence | Where-Object { $null -ne $_ })
+    if ($evidence.Count -gt 8 -or @($evidence | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[A-Za-z0-9_-]{1,128}$' }).Count) {
+        throw 'Evidence needs at most 8 call IDs of earlier results, as their continuation summary lines begin.'
+    }
     $scope = foreach ($path in $paths) {
         $relative = (ConvertTo-HarnessSlashPath (Resolve-AgentWorkPath $Context $path.Trim())).TrimEnd('/')
         # The workspace itself is a valid scope; any other path passes the tools' confinement checks.
@@ -235,13 +338,34 @@ function Invoke-AgentExplore {
     $steps = 10
     $instructions = $script:PackExplorePrompt.Replace('{{WORKSPACE}}', $root).Replace('{{STEPS}}', [string]$steps)
     $names = @('read', 'search', 'view_file', 'grep_search', 'codebase_search', 'view_file_outline', 'view_code_item', 'find_symbol')
-    $script:PackDelegateReads = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $delegateReads = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $delegateKey = $Context.PSObject.Properties['DelegateId'] -and $Context.DelegateId ? [string]$Context.DelegateId : ''
+    if ($delegateKey) {
+        $observed.DelegateByKey[$delegateKey] = $delegateReads
+    }
+    [Threading.Monitor]::Enter($observed.DelegateLock)
     try {
-        $found = $script:Harness.AgentRuntime.Delegate($Context, "$task`nPaths: $(@($scope.Relative) -join ', ')", $instructions, $names, $steps)
-        $reads = @($script:PackDelegateReads)
+        $observed.DelegateFrames.Add($delegateReads)
     }
     finally {
-        $script:PackDelegateReads = $null
+        [Threading.Monitor]::Exit($observed.DelegateLock)
+    }
+    try {
+        $found = $script:Harness.AgentRuntime.Delegate($Context, "$task`nPaths: $(@($scope.Relative) -join ', ')", $instructions, $names, $steps, [string[]]$evidence)
+        $reads = @($delegateReads)
+    }
+    finally {
+        [Threading.Monitor]::Enter($observed.DelegateLock)
+        try {
+            $null = $observed.DelegateFrames.Remove($delegateReads)
+        }
+        finally {
+            [Threading.Monitor]::Exit($observed.DelegateLock)
+        }
+        if ($delegateKey) {
+            $removed = $null
+            $null = $observed.DelegateByKey.TryRemove($delegateKey, [ref]$removed)
+        }
     }
     $comparison = Get-HarnessPathComparison
     $separator = [IO.Path]::DirectorySeparatorChar
@@ -265,7 +389,35 @@ function Invoke-AgentExplore {
         $observed.Gaps.Add(@{ Stopped = $stopped; Unread = @($scope | Where-Object { $_.Relative -cin $unread }) })
     }
     $excerpt = Get-HarnessTextExcerpt $text $state.Config.'Agent.MaxReadBytes'
-    Complete-AgentToolCall -Context (New-AgentPresentedContext $Context $Call) -Call $Call -Data @{ Output = $excerpt.Text; steps = $found.Steps; stop_reason = $found.StopReason; read = $read; unread = $unread }
+    Complete-AgentToolCall -Context (New-AgentPresentedContext $Context $Call) -Call $Call -Data @{ Output = $excerpt.Text; steps = $found.Steps; stop_reason = $found.StopReason; read = $read; unread = $unread; evidence = $evidence }
+}
+function Invoke-AgentRecall {
+    # An earlier result of this conversation in full, as the model first received it. The engine holds them in memory,
+    # bounded, so evidence a continuation summary shortened stays reachable without rerunning its call.
+    [CmdletBinding()]
+    param($Context, $Call)
+    $state = $Context.State
+    $null = Get-AgentRunObservation $Context (Get-HarnessOperationDirectory $state)
+    $id = $Call.Arguments.CallId
+    if ($id -isnot [string] -or $id.Trim() -cnotmatch '^[A-Za-z0-9_-]{1,128}$') {
+        throw 'CallId needs the ID of an earlier tool call: the first word of its continuation summary line.'
+    }
+    $id = $id.Trim()
+    $found = $script:Harness.AgentRuntime.Recall($state, $Context.AgentLease, $id)
+    if (-not $found) {
+        throw (New-AgentRefusal -Code RecallUnavailable -Message "No earlier result with call ID $id is held for this conversation." -Next 'Results still shown in full need no recall; otherwise re-read the file or rerun the command.')
+    }
+    if ($found.Ambiguous) {
+        throw (New-AgentRefusal -Code RecallUnavailable -Message "Call ID $id names results of more than one run in this conversation." -Next 'Re-read the file or rerun the command.')
+    }
+    $header = "Result of call $id ($($found.Tool), $($found.Status)) as first returned; files and command output may have changed since.`n"
+    $note = "`n[Recalled result truncated to the tool output limit.]"
+    # The same bound Complete-AgentToolCall applies, so the truncation note is never cut off.
+    $bound = [Math]::Min($state.Config.'Agent.MaxReadBytes', $state.Config.'Agent.MaxCaptureBytes')
+    $limit = [Math]::Max(0, $bound - [Text.Encoding]::UTF8.GetByteCount($header + $note))
+    $excerpt = Get-HarnessTextExcerpt $found.Text $limit
+    $text = $header + $excerpt.Text + ($excerpt.Truncated ? $note : '')
+    Complete-AgentToolCall -Context (New-AgentPresentedContext $Context $Call) -Call $Call -Data @{ Output = $text; recalled = $id; tool = $found.Tool }
 }
 function Invoke-AgentFindingCheck {
     # Records a suspected defect with its trigger and consequence; a fresh read-only sub-agent tries to refute it and
@@ -658,12 +810,17 @@ function Invoke-AgentFileCheck {
     $observed = Get-AgentRunObservation $Context $root
     $relative = Resolve-AgentWorkPath $Context $Call.Arguments.AbsolutePath
     $physical = Resolve-AgentToolPath -State $state -Root $root -Path $relative -Context $Context
-    if ([IO.Path]::GetExtension($physical) -notin @('.ps1', '.psm1', '.psd1')) {
-        throw 'check_file checks PowerShell files (.ps1, .psm1, .psd1); run the project''s own check for other files.'
+    if (-not (Test-AgentCodeIntelligenceCapability -Capability Review -Path $physical)) {
+        $supported = @(Get-AgentCodeIntelligenceExtension -Capability Review)
+        $psOnly = $supported.Count -gt 0 -and -not @($supported | Where-Object { $_ -notin @('.ps1', '.psm1', '.psd1') }).Count
+        if ($psOnly -or -not $supported.Count) {
+            throw 'check_file checks PowerShell files (.ps1, .psm1, .psd1); run the project''s own check for other files.'
+        }
+        throw "check_file checks supported language files ($($supported -join ', ')); run the project's own check for other files."
     }
     $file = Read-HarnessTextFile $physical $state.Config.'Agent.MaxFileBytes' -NoHardLinks
     $changed = $observed.Changed.ContainsKey($physical)
-    $review = Invoke-HarnessService -Harness $script:Harness -Name 'source.review' -Arguments @($Context, $physical, ($changed ? $observed.Changed[$physical].Text : $null), $file.Text, $true) -Required
+    $review = Invoke-AgentCodeIntelligence -Path $physical -Capability Review -Arguments @($Context, $physical, ($changed ? $observed.Changed[$physical].Text : $null), $file.Text, $true) -Required
     $scope = $changed ? 'introduced by this run' : 'in the file'
     $lines = @($review.Diagnostics | Select-Object -First 50 | ForEach-Object { "$($_.Severity) $($_.Code) line $($_.Line): $($_.Message)" })
     $text = ($lines.Count ? "${relative}: $(@($review.Diagnostics).Count) problems $scope.`n$($lines -join "`n")" : ($review.Analyzer -ceq 'ran' ? "${relative}: no parse errors or analyzer warnings $scope." : "${relative}: no parse errors $scope; the analyzer did not run, so analyzer warnings are unchecked.")) + "`nAnalyzer: $($review.Analyzer)."
@@ -685,7 +842,7 @@ function New-AgentRenameChange {
     $files = [Collections.Generic.List[object]]::new(); $renamed = @(); $skipped = @(); $occurrences = 0; $definitions = 0; $conflicts = 0; $count = 0; $bytes = 0L
     foreach ($relative in @(Get-AgentWorkspaceListing -State $Tool.State -Root $Tool.Root -Context $Tool.Context)) {
         $Tool.Context.CancellationToken.ThrowIfCancellationRequested()
-        if ([IO.Path]::GetExtension($relative) -notin @('.ps1', '.psm1', '.psd1') -or ($scope -and -not [string]::Equals($relative, $scope, $paths) -and -not $relative.StartsWith("$scope/", $paths))) {
+        if (-not (Test-AgentCodeIntelligenceCapability -Capability Rename -Path $relative) -or ($scope -and -not [string]::Equals($relative, $scope, $paths) -and -not $relative.StartsWith("$scope/", $paths))) {
             continue
         }
         $path = Resolve-AgentToolPath -State $Tool.State -Root $Tool.Root -Path $relative -Context $Tool.Context -Inventory
@@ -697,7 +854,10 @@ function New-AgentRenameChange {
             throw 'The rename scope exceeds 2000 files, Agent.MaxFileBytes or 32 MiB; narrow Path.'
         }
         $file = Read-HarnessTextFile $path $maxFile -NoHardLinks
-        $result = Invoke-HarnessService -Harness $script:Harness -Name 'source.rename' -Arguments @($path, $file.Text, $name, $newName) -Required
+        $result = Invoke-AgentCodeIntelligence -Path $path -Capability Rename -Arguments @($path, $file.Text, $name, $newName) -Required
+        if ($null -eq $result) {
+            continue
+        }
         if ($result.ParseErrors) {
             $skipped += $relative
             continue

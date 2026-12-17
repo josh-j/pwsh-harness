@@ -20,10 +20,18 @@ function Invoke-EngineHostCommand {
     $oldPump = $store['ContextPump']; $oldCancellation = $store['ContextCancellation']
     $store['ContextPump'] = $Pump; $store['ContextCancellation'] = $CancellationToken
     try {
-        $result = Invoke-EnginePoint -Store $store -Entry $store.Points.Commands[$name] -Arguments @([pscustomobject]@{
-                State = $State; Arguments = $arguments; Confirm = $Confirm; UserInitiated = $UserInitiated
-                Pump = $Pump; CancellationToken = $CancellationToken
-            }) -Rethrow
+        $commandContext = [pscustomobject]@{
+            State = $State; Arguments = $arguments; Confirm = $Confirm; UserInitiated = $UserInitiated
+            Pump = $Pump; CancellationToken = $CancellationToken
+        }
+        # A pending external tool call (Approve mode) is approved by the engine that prepared it, from typed input only.
+        if ($name -ceq 'approve' -and $UserInitiated -and -not $arguments -and (Get-EngineAgentState $store $State).Loop) {
+            $approved = Invoke-EngineAgentToolApproval -Store $store -State $State -Context $commandContext
+            if ($approved) {
+                return Invoke-EngineAgentContinuation -Store $store -State $State -ApprovedResult $approved -OnIdle $Pump
+            }
+        }
+        $result = Invoke-EnginePoint -Store $store -Entry $store.Points.Commands[$name] -Arguments @($commandContext) -Rethrow
         if ($name -ceq 'approve' -and (Get-EngineAgentState $store $State).Loop) {
             return Invoke-EngineAgentContinuation -Store $store -State $State -ApprovedResult $result -OnIdle $Pump
         }
@@ -94,7 +102,6 @@ function Invoke-EngineActionGeneration {
     }
 }
 function Invoke-EngineHostAction {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'message', Justification = 'Callback scriptblock signature fixed by its invoker.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSupportsShouldProcess', '', Justification = 'WhatIf and Confirm are harness action arguments forwarded to the run gate, not cmdlet common parameters.')]
     [CmdletBinding()]
     param($Store, [string]$Name, $State, $Block, [string]$Arguments, [scriptblock]$Confirm)
@@ -166,7 +173,7 @@ function Invoke-EngineHostAction {
         Assert-EngineSessionIdle $State
         $Store.Host.OperationControl.Transition($actionOperation, 'Check', $context.CancellationToken)
         $Store.Host.OperationControl.Transition($actionOperation, 'Approve', $context.CancellationToken)
-        $context.Confirm = { param($message) $true }
+        $context.Confirm = { $true }
     }
     $generate = ${function:Invoke-EngineActionGeneration}
     $requiresReview = $entry.RequiresConfirmation
@@ -225,6 +232,38 @@ function Invoke-EngineHostAction {
     }
     $result
 }
+function Get-EngineHostCommandCompletion {
+    [CmdletBinding()]
+    param($Store, [string]$Name, [string]$Arguments = '', $State = $null)
+    Assert-EngineHostActive $Store
+    if ($null -ne $State) {
+        Assert-EngineSessionOwner $Store $State
+    }
+    $commandName = ([string]$Name).Trim().TrimStart('/').ToLowerInvariant()
+    if (-not $commandName -or -not $Store.Points.Commands.ContainsKey($commandName)) {
+        return , [string[]]@()
+    }
+    $entry = $Store.Points.Commands[$commandName]
+    if (-not $entry.ContainsKey('Completer') -or $entry.Completer -isnot [scriptblock]) {
+        return , [string[]]@()
+    }
+    $point = @{
+        Category  = 'Commands'
+        Name      = "$commandName/complete"
+        Extension = $entry.Extension
+        Handler   = $entry.Completer
+    }
+    $results = [Collections.Generic.List[string]]::new()
+    foreach ($candidate in @(Invoke-EnginePoint -Store $Store -Entry $point -Arguments @([string]$Arguments, $State))) {
+        if ($null -ne $candidate) {
+            $text = [string]$candidate
+            if ($text.Length -gt 0) {
+                $results.Add($text)
+            }
+        }
+    }
+    return , $results.ToArray()
+}
 function Get-EngineHostRender {
     [CmdletBinding()]
     param($Store, [string]$Name, $State, $Width, $Height)
@@ -237,7 +276,8 @@ function Initialize-EngineHostAction {
     [CmdletBinding()]
     param($Store)
     Add-EngineHostMethod -Store $Store -Endpoint $Store.Host.Commands -Methods @{
-        Invoke = ${function:Invoke-EngineHostCommand}
+        Invoke   = ${function:Invoke-EngineHostCommand}
+        Complete = ${function:Get-EngineHostCommandCompletion}
     }
     Add-EngineHostMethod -Store $Store -Endpoint $Store.Host.Actions -Methods @{
         Invoke = ${function:Invoke-EngineHostAction}

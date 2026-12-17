@@ -1,5 +1,7 @@
-. (Join-Path $PSScriptRoot 'ProcessOutput.ps1')
-. (Join-Path $PSScriptRoot 'Sandbox.ps1')
+#Requires -Version 7.6
+foreach ($block in Get-HarnessScriptBlock -Path @('ProcessOutput', 'Sandbox').ForEach({ Join-Path $PSScriptRoot "$_.ps1" })) {
+    . $block
+}
 function Get-PowerShellLastCode {
     [CmdletBinding()]
     param([object]$State, [object]$CodeBlock)

@@ -27,7 +27,8 @@ function New-HarnessModelProfile {
         [Alias('Agent.MaxReadBytes')][int]$AgentMaxReadBytes = 0,
         [Alias('Agent.MaxTotalTokens')][int]$AgentMaxTotalTokens = 0,
         [Alias('Agent.CompactTokens')][int]$AgentCompactTokens = 0,
-        [string]$Presentation = ''
+        [string]$Presentation = '',
+        [bool]$RequireReasoning = $false
     )
     $value = [HarnessModelProfile]::new()
     $value.Name = $Name
@@ -49,6 +50,7 @@ function New-HarnessModelProfile {
     $value.AgentMaxTotalTokens = $AgentMaxTotalTokens
     $value.AgentCompactTokens = $AgentCompactTokens
     $value.Presentation = $Presentation
+    $value.RequireReasoning = $RequireReasoning
     $value.Validate()
     $value
 }

@@ -163,6 +163,13 @@ function New-GeminiRequestBody {
                 $parts.Add(@{ functionResponse = $response })
             }
         }
+        elseif ($message.content -is [Collections.IList]) {
+            # A user message with images: inline_data parts, then its text.
+            foreach ($part in $message.content) {
+                $image = $part.type -ceq 'image_url' ? (ConvertFrom-OpenAIImagePart $part) : $null
+                $parts.Add(($image ? @{ inline_data = @{ mime_type = $image.MediaType; data = $image.Data } } : @{ text = [string]$part.text }))
+            }
+        }
         else {
             $turn = $message.provider_turn ? $Cache.Turns[$message.provider_turn] : $null
             $historical = -not $turn -and @($message.tool_calls | Where-Object { $_ }).Count

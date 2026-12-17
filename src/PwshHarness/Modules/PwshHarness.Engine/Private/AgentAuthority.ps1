@@ -6,7 +6,7 @@ function Initialize-EngineAgentState {
     $Session.Config.Autonomy = 'Approve'
     $record = [pscustomobject]@{
         Epoch = 0L; Activation = $null; ReadOnly = $false; Lease = $null; ConversationId = [string]$Session.SessionId
-        Transcript = $Session.Transcript; Config = $Session.Config; RevocationReason = ''; Loop = $null; Resume = $null; HistoryCache = $null
+        Transcript = $Session.Transcript; Config = $Session.Config; RevocationReason = ''; Loop = $null; Resume = $null; HistoryCache = $null; Evidence = $null
     }
     $Store.AgentStates.Add($Session, $record)
 }
@@ -26,6 +26,10 @@ function Clear-EngineAgentAuthority {
     $Record.Activation = $null
     $Record.ReadOnly = $false
     $Record.RevocationReason = $Reason
+    if ($Reason -ceq 'ConversationReset') {
+        # Results recallable by call ID belong to the conversation a reset removes.
+        $Record.Evidence = $null
+    }
     $Session.Config.Autonomy = 'Approve'
     if ($Record.Lease) {
         $Record.Lease.Invalidated = $true
@@ -150,7 +154,7 @@ function Get-EngineAgentSnapshot {
         })
 }
 function New-EngineAgentControl {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Captured by GetNewClosure() script methods on the returned agent control facade.')]
     [CmdletBinding()]
     param($Store)
     $assertActive = ${function:Assert-EngineHostActive}

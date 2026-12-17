@@ -27,7 +27,7 @@ function Invoke-EngineOperationTransition {
     }
     if ($AutomaticLease) {
         $null = $Store.Host.AgentControl.AssertRun($record.Session, $AutomaticLease, $true)
-        if ($Signal -cne 'Approve' -or -not $record.Candidate -or $record.Candidate.Kind -cnotin @('write', 'edit', 'rename', 'pwsh')) {
+        if ($Signal -cne 'Approve' -or -not $record.Candidate -or -not $record.Candidate.AutoAuthorizable) {
             throw 'Automatic authorization is limited to prepared built-in agent operations.'
         }
         $record.AutomaticLease = $AutomaticLease
@@ -165,7 +165,7 @@ function Invoke-EngineOperationTransition {
     }
 }
 function New-EngineOperationControl {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Captured by GetNewClosure() script methods on the returned operation control facade.')]
     [CmdletBinding()]
     param($Store)
     $registerPatterns = ${function:Register-EngineSecretPattern}

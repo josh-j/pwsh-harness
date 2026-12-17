@@ -16,10 +16,12 @@ function New-HarnessPreparedOperation {
         [object[]]$Files = @(),
         [Collections.IDictionary]$Command,
         [Nullable[datetime]]$DeadlineUtc,
-        [string[]]$Risks = @()
+        [string[]]$Risks = @(),
+        [Nullable[bool]]$AutoAuthorizable = $null
     )
+    $allowAuto = $null -ne $AutoAuthorizable ? [bool]$AutoAuthorizable : ($Kind -cin @('write', 'edit', 'rename', 'pwsh'))
     $value = [HarnessPreparedOperation]::new($Id, $Kind, $Source, (Get-HarnessSha256 -Text $Source), $ContextRoot, (New-HarnessFrozen $Targets),
-        (New-HarnessFrozen $CapturedSettings), (New-HarnessFrozen $Files), (New-HarnessFrozen $Command), $DeadlineUtc, (New-HarnessFrozen $Risks))
+        (New-HarnessFrozen $CapturedSettings), (New-HarnessFrozen $Files), (New-HarnessFrozen $Command), $DeadlineUtc, (New-HarnessFrozen $Risks), $allowAuto)
     Assert-HarnessPreparedOperation -Value $value
     $value
 }

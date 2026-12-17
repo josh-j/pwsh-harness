@@ -1,15 +1,22 @@
 #Requires -Version 7.6
-. (Join-Path $PSScriptRoot 'AgentFiles.ps1')
-. (Join-Path $PSScriptRoot 'AgentSkills.ps1')
-. (Join-Path $PSScriptRoot 'AgentPresentation.ps1')
-. (Join-Path $PSScriptRoot 'AgentTasks.ps1')
-. (Join-Path $PSScriptRoot 'AgentSearch.ps1')
-. (Join-Path $PSScriptRoot 'AgentWork.ps1')
-. (Join-Path $PSScriptRoot 'AgentRewind.ps1')
-. (Join-Path $PSScriptRoot 'AgentLessons.ps1')
+foreach ($block in Get-HarnessScriptBlock -Path @('AgentFiles', 'AgentSkills', 'AgentPresentation', 'AgentTasks', 'AgentSearch', 'AgentWork', 'AgentRewind', 'AgentLessons').ForEach({ Join-Path $PSScriptRoot "$_.ps1" })) {
+    . $block
+}
 $script:PackToolOperations = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
 $script:PackToolObservations = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
 $script:PackFailedChanges = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+function Get-AgentToolSpec {
+    # Resolves a built-in agent tool specification from this pack or from a companion built-in tool extension.
+    [CmdletBinding()]
+    param([string]$Name)
+    if ($script:PackTools.ContainsKey($Name)) {
+        return $script:PackTools[$Name]
+    }
+    if ($script:Harness -and $script:Harness.Services.Contains("agent.tool.$Name")) {
+        return Invoke-HarnessService -Harness $script:Harness -Name "agent.tool.$Name" -Arguments @()
+    }
+    $null
+}
 function ConvertFrom-AgentToolArgument {
     [CmdletBinding()]
     param([string]$Name, [string]$Json, [string]$Id = ([guid]::NewGuid().ToString('N')))
@@ -19,13 +26,14 @@ function ConvertFrom-AgentToolArgument {
         }
         return ConvertFrom-AgentPresentedArgument -Name $Name -Json $Json -Id $Id
     }
-    if ($Name -cnotin @($script:PackTools.Keys)) {
+    $spec = Get-AgentToolSpec -Name $Name
+    if (-not $spec) {
         throw 'Unknown built-in agent tool.'
     }
     if ([Text.Encoding]::UTF8.GetByteCount($Json) -gt 2097152) {
         throw 'Tool arguments exceed 2 MiB.'
     }
-    $schema = $script:PackTools[$Name].Schema
+    $schema = $spec.Schema
     $document = [Text.Json.JsonDocument]::Parse($Json)
     try {
         if ($document.RootElement.ValueKind -ne 'Object') {
@@ -33,7 +41,7 @@ function ConvertFrom-AgentToolArgument {
         }
         $arguments = @{}
         foreach ($field in $document.RootElement.EnumerateObject()) {
-            if ($field.Name -cnotin @($schema.Keys) -and $script:PackTools[$Name].Ignored -and $field.Name -imatch $script:PackTools[$Name].Ignored) {
+            if ($field.Name -cnotin @($schema.Keys) -and $spec.Ignored -and $field.Name -imatch $spec.Ignored) {
                 # A limit the harness owns, such as the command timeout or output retention: accepted and ignored.
                 continue
             }
@@ -201,7 +209,8 @@ function Complete-AgentToolCall {
     if ($cause -and $cause.Data['Refusal']) {
         $errorData.code = $cause.Data['Refusal']; $errorData.next = $cause.Data['Next']
     }
-    $role = $script:PackTools.ContainsKey($Call.Name) ? $script:PackTools[$Call.Name].Role : 'tool-result'
+    $spec = Get-AgentToolSpec -Name $Call.Name
+    $role = $spec ? $spec.Role : 'tool-result'
     $script:Harness.AddTranscript($Context.State, $role, '', @{ Id = $id; CallId = $Call.Id; Tool = $Call.Name; Data = (New-HarnessFrozen $Data); Error = $errorData })
     $model = [ordered]@{}
     if ($Call.Name -ceq 'pwsh' -and $Data) {
@@ -246,8 +255,8 @@ function Complete-AgentToolCall {
     }
     $directoryRules = $status -ceq 'ok' -and $Call.Name -cin @('read', 'edit', 'write') -and $Call.Arguments -is [Collections.IDictionary] ? (Get-AgentDirectoryRule $Context $Call) : [string]$model['directory_rules']
     $contextKey = ''
-    if ($status -cne 'cancelled' -and $Call.Name -cin @('read', 'search', 'pwsh', 'view_file_outline', 'view_code_item', 'find_symbol', 'check_file') -and $Call.Arguments -is [Collections.IDictionary]) {
-        # An identical later read, search or command supersedes this result when the engine compacts the run.
+    if ($status -cne 'cancelled' -and $Call.Name -cin @('read', 'search', 'pwsh', 'view_file_outline', 'view_code_item', 'find_symbol', 'check_file', 'recall_result') -and $Call.Arguments -is [Collections.IDictionary]) {
+        # An identical later read, search, command or recall supersedes this result when the engine compacts the run.
         $arguments = [ordered]@{}
         foreach ($entry in @($Call.Arguments.GetEnumerator() | Sort-Object Key)) {
             $arguments[$entry.Key] = $entry.Value
@@ -377,7 +386,7 @@ function Read-AgentToolData {
 }
 function Get-AgentEditMissHint {
     # Says why a before text missed: a match outside the given lines, or the first line that differs from the file, so
-    # a retry fixes that line instead of resending the same text. Backslashes escaped twice are repaired before matching.
+    # a retry fixes that line instead of resending the same text.
     [CmdletBinding()]
     param([string]$Text, [string]$Before)
     $newline = '\r\n|\n|\r'
@@ -400,32 +409,11 @@ function Get-AgentEditMissHint {
     $sent = @($Before -split $newline)
     " Before line $($line + 1) of $($sent.Count) differs from file line ${fileLine}; the file has: $(@($Text -split $newline)[$fileLine - 1]) -- the before text has: $($sent[$line])"
 }
-function Repair-AgentEditEscape {
-    # A before text the file lacks but has once each doubled backslash is single was escaped twice in JSON, and so was
-    # its after text. Luna sent such edits in most rounds, and each refusal cost a step (h-hist-10 literal-context: 2).
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param([string]$Text, [string]$Before, [string]$After)
-    for ($candidate = $Before; -not $Text.Contains($candidate, [StringComparison]::Ordinal) -and $candidate.Contains('\\'); ) {
-        $candidate = $candidate.Replace('\\', '\'); $After = $After.Replace('\\', '\')
-        if ($Text.Contains($candidate, [StringComparison]::Ordinal)) {
-            return @{ Before = $candidate; After = $After; Repaired = $true }
-        }
-    }
-    @{ Before = $Before; After = $After; Repaired = $false }
-}
 function Set-AgentObservation {
     [CmdletBinding()]
-    param($Observations, [string]$Path, [string]$Hash, [int]$Step, [switch]$Written)
-    # Seen keeps every hash this run observed for the path, so an edit naming an earlier one is told from an outside change.
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    if ($Observations.ContainsKey($Path) -and $Observations[$Path]['Seen']) {
-        $seen.UnionWith([Collections.Generic.IEnumerable[string]]$Observations[$Path].Seen)
-        # The run's own write keeps its earlier view: a second edit in the same step lost a step to a refusal (h-hist-12).
-        $Step = $Written ? [Math]::Min($Step, $Observations[$Path].Step) : $Step
-    }
-    $null = $seen.Add($Hash)
-    $Observations[$Path] = @{ Hash = $Hash; Step = $Step; Seen = $seen }
+    param($Observations, [string]$Path, [string]$Hash, [int]$Step)
+    # A read or write becomes observed only after the model receives this step's results.
+    $Observations[$Path] = @{ Hash = $Hash; Step = $Step }
 }
 function New-AgentToolFileChange {
     [CmdletBinding()]
@@ -442,11 +430,6 @@ function New-AgentToolFileChange {
         if (-not $observed) {
             throw 'Use read and wait for its result in the current agent run before omitting expected_sha256.'
         }
-        $expected = $observed
-    }
-    elseif ($Tool.Spec.Edit -and $expected -and $observed -ceq $file.Hash -and $record['Seen'] -and $record.Seen.Contains($expected)) {
-        # A hash this run read before its own later change: nothing outside the run changed the file, and the before
-        # text must still match the current bytes. Luna runs lost a step to each such refusal (h-hist-10).
         $expected = $observed
     }
     if ($file.Exists -and -not $expected) {
@@ -466,17 +449,6 @@ function New-AgentToolFileChange {
     $sent = 0
     $editHunks = @($arguments.hunks | Where-Object { $_ } | ForEach-Object { @{ Number = ++$sent; start_line = $_.start_line; end_line = $_.end_line; before = (& $eol $_.before); after = (& $eol $_.after) } } | Sort-Object -Stable { [long]$_.start_line })
     $before = & $eol $arguments.before; $after = & $eol $arguments.after
-    $unescaped = $false
-    if ($Tool.Spec.Edit) {
-        foreach ($hunk in $editHunks) {
-            $pair = Repair-AgentEditEscape $file.Text $hunk.before $hunk.after
-            $hunk.before = $pair.Before; $hunk.after = $pair.After; $unescaped = $unescaped -or $pair.Repaired
-        }
-        if (-not $arguments.ContainsKey('hunks')) {
-            $pair = Repair-AgentEditEscape $file.Text $before $after
-            $before = $pair.Before; $after = $pair.After; $unescaped = $unescaped -or $pair.Repaired
-        }
-    }
     if ($Tool.Spec.Edit -and $arguments.ContainsKey('hunks')) {
         $starts = @(0) + @([regex]::Matches($file.Text, '\r\n|\n|\r') | ForEach-Object { $_.Index + $_.Length })
         $builder = [Text.StringBuilder]::new()
@@ -546,7 +518,7 @@ function New-AgentToolFileChange {
         $text = $arguments.allow_multiple ? ($file.Text.Substring(0, $start) + $region.Replace($before, $after, [StringComparison]::Ordinal) + $file.Text.Substring($end)) : ($file.Text.Substring(0, $offset) + $after + $file.Text.Substring($offset + $before.Length))
     }
     $span = $Tool.Spec.Edit ? @{ Start = $start; End = $end; Offset = $offset } : $null
-    $format = Invoke-HarnessService -Harness $script:Harness -Name 'source.format' -Arguments @($Tool, $text, $span)
+    $format = Invoke-AgentCodeIntelligence -Path $Tool.Path -Capability Format -Arguments @($Tool, $text, $span)
     if ($format) {
         $text = $format.Text
     }
@@ -559,9 +531,6 @@ function New-AgentToolFileChange {
     $Tool.Data = @{ before_sha256 = $file.Hash; after_sha256 = $Tool.Files[0].FinalHash; bytes_written = $final.Length }
     if ($Tool['Folders']) {
         $Tool.Data.created_folders = @($Tool.Folders | ForEach-Object { ConvertTo-HarnessSlashPath ([IO.Path]::GetRelativePath($Tool.Root, $_)) })
-    }
-    if ($unescaped) {
-        $Tool.Data.note = 'The before text matched once each doubled backslash was made single, so the after text was changed the same way. Send backslashes as the file has them (one backslash is \\ in JSON).'
     }
     if ($Tool.Context.PSObject.Properties['PresentedCall']) {
         $Tool.Data.diff = Format-AgentPresentedDiff $file.Text $text
@@ -590,7 +559,7 @@ function New-AgentToolFileChange {
         $excerpt = Get-HarnessTextExcerpt $hunk ([Math]::Min(8192, $Tool.State.Config.'Agent.MaxReadBytes'))
         $Tool.Data.hunk = $excerpt.Text; $Tool.Data.truncated = $excerpt.Truncated
     }
-    $null = Invoke-HarnessService -Harness $script:Harness -Name 'source.diagnostics' -Arguments @($Tool, $text, ($format ? $format.Note : ''))
+    $null = Invoke-AgentCodeIntelligence -Path $Tool.Path -Capability Diagnostics -Arguments @($Tool, $text, ($format ? $format.Note : ''))
 }
 function New-AgentToolCommand {
     [CmdletBinding()]
@@ -649,8 +618,9 @@ function Assert-AgentToolBound {
     if (Test-AgentPresentedName $Call.Name) {
         return
     }
-    foreach ($name in $script:PackTools[$Call.Name].Schema.Keys) {
-        $rule = $script:PackTools[$Call.Name].Schema[$name]
+    $spec = Get-AgentToolSpec -Name $Call.Name
+    foreach ($name in $spec.Schema.Keys) {
+        $rule = $spec.Schema[$name]
         $value = $Call.Arguments[$name]
         if ($rule.Kind -eq 'String' -and $null -ne $value -and
             (($rule.ContainsKey('Min') -and $value.Length -lt $rule.Min) -or ($rule.ContainsKey('Max') -and $value.Length -gt $rule.Max) -or ($rule.Nonblank -and [string]::IsNullOrWhiteSpace($value)))) {
@@ -680,7 +650,7 @@ function Invoke-AgentToolCall {
     $settings = @{} + $state.Config
     $settings.Autonomy = 'Approve'
     $null = $script:Harness.ConfigService.Resolve($settings)
-    $tool = @{ Context = $Context; CancellationToken = $Context.CancellationToken; Run = $run; State = $state; SessionId = [string]$state.SessionId; Root = (Get-HarnessOperationDirectory $state); Call = $Call; Spec = $script:PackTools[$Call.Name]
+    $tool = @{ Context = $Context; CancellationToken = $Context.CancellationToken; Run = $run; State = $state; SessionId = [string]$state.SessionId; Root = (Get-HarnessOperationDirectory $state); Call = $Call; Spec = (Get-AgentToolSpec -Name $Call.Name)
         Settings = ($state.Config | ConvertTo-Json -Depth 30 -Compress); Inclusions = (@($state.Context.IncludeFiles.ToArray(), $state.Context.ExcludeFiles.ToArray()) | ConvertTo-Json -Compress)
         Files = @(); Command = $null; Risks = @(); Operation = $null; Result = $null; Timeout = (Get-HarnessRunSetting $state -Agent:($run -and $Call.Name -ceq 'pwsh')).TimeoutSeconds
     }
@@ -718,7 +688,7 @@ function Invoke-AgentToolCall {
             return Complete-AgentToolCall -Context $Context -Call $Call -Data @{ directory_rules = $rules } -Failure $failure
         }
     }
-    if ($run -and $tool.Spec.Execute) {
+    if ($run -and $tool.Spec.Execute -and -not $tool.Spec['SkipRewind']) {
         Start-AgentRewind -Context $Context -Run $run -Root $tool.Root
     }
     & $tool.Spec.Prepare $tool
@@ -760,6 +730,10 @@ function Invoke-AgentToolCall {
             $failure.Data['AgentNotExecuted'] = $true
             return Complete-AgentToolCall -Context $Context -Call $Call -Data @{ directory_rules = $rules.ToString() } -Failure $failure
         }
+    }
+    if ($tool.Spec['DirectInAuto'] -and $run -and $run.Mode -cne 'Approve') {
+        # Auto executes directly; Approve reviews each exact request. ReadOnly never offers Effect tools.
+        return Complete-AgentToolCall -Context $Context -Call $Call -Data (& $tool.Spec.Execute $tool $Context)
     }
     if (-not $tool.Spec.Execute) {
         $result = Complete-AgentToolCall -Context $Context -Call $Call -Data $tool.Data
@@ -891,7 +865,7 @@ function Invoke-AgentToolApproval {
         foreach ($file in @($result.Status -ceq 'ok' ? $tool.Files : @()).Where({ $_ })) {
             # A file this run created holds exactly the text the model wrote, so a later step may replace it without a view.
             if ($null -ne $tool.Observations -and ($tool.Observations.ContainsKey($file.Path) -or -not $file.BeforeExists)) {
-                Set-AgentObservation -Observations $tool.Observations -Path $file.Path -Hash $file.FinalHash -Step $tool.Context.AgentStep -Written
+                Set-AgentObservation -Observations $tool.Observations -Path $file.Path -Hash $file.FinalHash -Step $tool.Context.AgentStep
             }
             if ($null -ne $tool.Changed -and -not $tool.Changed.ContainsKey($file.Path)) {
                 # The completion review compares against the text before this run's first change.
@@ -987,7 +961,7 @@ function Get-AgentCompletionReview {
             $null = Resolve-AgentToolPath -State $Context.State -Root $observed.Root -Path $entry.Value.Relative -Context $Context
             $file = Read-HarnessTextFile $entry.Key $Context.State.Config.'Agent.MaxFileBytes' -AllowMissing -NoHardLinks
             if ($file.Exists) {
-                foreach ($diagnostic in @(Invoke-HarnessService -Harness $script:Harness -Name 'source.review' -Arguments @($Context, $entry.Key, $entry.Value.Text, $file.Text)) | Select-Object -First 12) {
+                foreach ($diagnostic in @(Invoke-AgentCodeIntelligence -Path $entry.Key -Capability Review -Arguments @($Context, $entry.Key, $entry.Value.Text, $file.Text)) | Select-Object -First 12) {
                     "$($entry.Value.Relative): $($diagnostic.Severity) $($diagnostic.Code) line $($diagnostic.Line): $($diagnostic.Message)"
                 }
             }
@@ -1007,7 +981,7 @@ function Get-AgentCompletionReview {
                 $path = Resolve-AgentToolPath -State $Context.State -Root $observed.Root -Path $relative -Context $Context
                 $file = Read-HarnessTextFile $path $Context.State.Config.'Agent.MaxFileBytes' -AllowMissing -NoHardLinks
                 # A restored path is a requirement to inspect current source, never an old hash or baseline.
-                $diagnostics = $file.Exists ? @(Invoke-HarnessService -Harness $script:Harness -Name 'source.review' -Arguments @($Context, $path, $null, $file.Text)) : @()
+                $diagnostics = $file.Exists ? @(Invoke-AgentCodeIntelligence -Path $path -Capability Review -Arguments @($Context, $path, $null, $file.Text)) : @()
                 if ($diagnostics.Count) {
                     foreach ($diagnostic in $diagnostics | Select-Object -First 12) {
                         "${relative}: $($diagnostic.Severity) $($diagnostic.Code) line $($diagnostic.Line): $($diagnostic.Message)"
@@ -1044,6 +1018,9 @@ function Get-AgentCompletionReview {
 function Invoke-AgentCompletionPolicy {
     [CmdletBinding()]
     param([string]$Moment, $View)
+    if ($Moment -cin @('BeforeTool', 'AfterTool')) {
+        return
+    }
     # Policy memory follows a stopped task across a fresh lease and host; fresh tasks start with empty memory.
     $plan = $null
     if ($script:PackRunPlans.TryGetValue($View.AgentLease, [ref]$plan)) {
@@ -1059,7 +1036,7 @@ function Invoke-AgentCompletionPolicy {
         $observed = Get-AgentRunObservation -Context $View -Root $root
         $observed.SourceValidation = [Collections.Generic.HashSet[string]]::new([StringComparer]::FromComparison((Get-HarnessPathComparison)))
         foreach ($relative in @($View.Memory.SourceValidation.Paths | Select-Object -First 2000)) {
-            if ($relative -is [string] -and $relative.Length -le 4096 -and [IO.Path]::GetExtension($relative) -in @('.ps1', '.psm1', '.psd1')) {
+            if ($relative -is [string] -and $relative.Length -le 4096 -and (Test-AgentCodeIntelligenceCapability -Capability Review -Path $relative)) {
                 try {
                     $null = Resolve-AgentToolPath -State $View.State -Root $root -Path $relative -Context $View
                     $null = $observed.SourceValidation.Add($relative)
@@ -1071,7 +1048,7 @@ function Invoke-AgentCompletionPolicy {
         }
     }
     if ($observed) {
-        $paths = @($observed.Changed.Values | ForEach-Object Relative | Where-Object { [IO.Path]::GetExtension($_) -in @('.ps1', '.psm1', '.psd1') })
+        $paths = @($observed.Changed.Values | ForEach-Object Relative | Where-Object { Test-AgentCodeIntelligenceCapability -Capability Review -Path $_ })
         if ($observed.ContainsKey('SourceValidation')) {
             $paths += @($observed.SourceValidation)
         }
@@ -1146,8 +1123,9 @@ function Register-AgentRuntime {
             # A check sent with a change that failed would test unchanged code, so it is not run; this lets the model
             # send an edit and its check in one step instead of two (h-hist-10: 22 of 146 steps were a lone edit).
             $lease = $Context.PSObject.Properties['AgentLease'] ? $Context.AgentLease : $null
+            $name = Get-AgentCanonicalToolName -Name $Call.Name
             $failed = $null
-            if ($lease -and $Call.Name -cin @('pwsh', 'check_file') -and $script:PackFailedChanges.TryGetValue($lease, [ref]$failed) -and $failed.Step -eq $Context.AgentStep) {
+            if ($lease -and $name -cin @('pwsh', 'check_file') -and $script:PackFailedChanges.TryGetValue($lease, [ref]$failed) -and $failed.Step -eq $Context.AgentStep) {
                 $skip = [InvalidOperationException]::new("Not run: the $($failed.Tool) earlier in this step failed, so this would check unchanged code. Fix the change and send this call with it again.")
                 $skip.Data['AgentNotExecuted'] = $true
                 return Complete-AgentToolCall -Context $Context -Call $Call -Data $null -Failure $skip
@@ -1158,7 +1136,7 @@ function Register-AgentRuntime {
             catch {
                 Complete-AgentToolCall -Context $Context -Call $Call -Data $null -Failure $_.Exception
             }
-            if ($lease -and $Call.Name -cin @('edit', 'write', 'rename', 'rename_symbol') -and $result.Status -ceq 'error') {
+            if ($lease -and $name -cin @('edit', 'write', 'rename', 'rename_symbol') -and $result.Status -ceq 'error') {
                 $script:PackFailedChanges.AddOrUpdate($lease, @{ Step = $Context.AgentStep; Tool = $Call.Name })
             }
             $result
@@ -1183,7 +1161,7 @@ function Register-AgentRuntime {
             if ($Parsed.CodeBlocks.Count -eq 1) {
                 New-HarnessToolCall -Id ([guid]::NewGuid().ToString('N')) -Name pwsh -Arguments @{ command = $Parsed.CodeBlocks[0].Code }
             }
-        }, $script:PackAgentPrompt, { param($Context, $Mode) Update-AgentTask $Context $Mode }, @($script:PackWorkSchemas), @('read', 'search', 'view_file', 'grep_search', 'codebase_search', 'update_plan', 'view_file_outline', 'view_code_item', 'find_symbol', 'explore', 'report_finding', 'check_file'))
+        }, $script:PackAgentPrompt, { param($Context, $Mode) Update-AgentTask $Context $Mode }, @($script:PackWorkSchemas), @('read', 'search', 'view_file', 'grep_search', 'codebase_search', 'update_plan', 'view_file_outline', 'view_code_item', 'find_symbol', 'explore', 'recall_result', 'report_finding', 'check_file'))
     # The completion review is a run policy: it answers once, when the run would complete and another step and time remain.
     $script:Harness.RunPolicies.Add('completion-review', { param($Moment, $View) Invoke-AgentCompletionPolicy $Moment $View }, 200, 'One review of the final answer against the run evidence.')
 }

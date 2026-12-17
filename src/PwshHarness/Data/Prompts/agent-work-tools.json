@@ -72,9 +72,22 @@
       "additionalProperties": false,
       "properties": {
         "Task": { "type": "string", "description": "The question to answer and report, with the line ranges, hunks or names you already know." },
-        "Paths": { "type": "array", "description": "1-12 absolute or workspace-relative files or directories to investigate.", "minItems": 1, "maxItems": 12, "items": { "type": "string" } }
+        "Paths": { "type": "array", "description": "1-12 absolute or workspace-relative files or directories to investigate.", "minItems": 1, "maxItems": 12, "items": { "type": "string" } },
+        "Evidence": { "type": "array", "description": "Optional call IDs of up to 8 earlier results whose exact text the sub-agent receives, instead of restating them in Task.", "maxItems": 8, "items": { "type": "string" } }
       },
       "required": ["Task", "Paths"]
+    }
+  },
+  {
+    "Name": "recall_result",
+    "Description": "Return an earlier tool result of this conversation in full, as you first received it, when a continuation summary or [Superseded] note shortened it and its excerpt is not enough.\nFiles and command output may have changed since; re-read or rerun for current state. Results still shown in full need no recall.",
+    "Parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "CallId": { "type": "string", "description": "The earlier call's ID: the first word of its continuation summary line." }
+      },
+      "required": ["CallId"]
     }
   },
   {

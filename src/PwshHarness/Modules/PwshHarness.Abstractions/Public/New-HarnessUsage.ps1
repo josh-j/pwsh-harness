@@ -19,7 +19,7 @@ function New-HarnessUsage {
         TotalTokens       = $TotalTokens
         CachedInputTokens = $CachedInputTokens
         ReasoningTokens   = $ReasoningTokens
-        Cost              = $Cost
+        Cost              = $null -eq $Cost ? $null : (ConvertTo-HarnessDecimal $Cost)
     }
     foreach ($name in $value.Keys) {
         if ($null -ne $value[$name] -and $value[$name] -lt 0) {

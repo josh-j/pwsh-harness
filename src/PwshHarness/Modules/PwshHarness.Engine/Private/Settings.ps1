@@ -159,8 +159,9 @@ function Read-EngineConfigFile {
     [CmdletBinding()]
     param([string]$Path)
     $file = @{}
-    if ([IO.Path]::Exists($Path)) {
-        $file = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable
+    $snapshot = Read-HarnessTextFile -Path $Path -MaximumBytes 1048576 -AllowMissing -NoHardLinks
+    if ($snapshot.Exists) {
+        $file = $snapshot.Text | ConvertFrom-Json -AsHashtable
         if ($file -isnot [Collections.IDictionary]) {
             throw "Configuration file $Path must contain a JSON object."
         }
@@ -169,12 +170,12 @@ function Read-EngineConfigFile {
 }
 function Resolve-EngineSetting {
     [CmdletBinding()]
-    param($Store, [hashtable]$Parameters = @{}, [string]$Path, [hashtable]$Declarations, [hashtable]$Providers = $null)
+    param($Store, [hashtable]$Parameters = @{}, [string]$Path, [hashtable]$Declarations, [hashtable]$Providers = $null, [hashtable]$FileData = $null)
     if (-not $Declarations) {
         $Declarations = $Store.Points.Settings
     }
     $Path = Resolve-EngineConfigPath -Store $Store -Path $Path
-    $file = Read-EngineConfigFile -Path $Path
+    $file = $null -ne $FileData ? $FileData : (Read-EngineConfigFile -Path $Path)
     $candidateProviders = $null -ne $Providers
     if ($null -eq $Providers) {
         $Providers = $Store.Points.Providers

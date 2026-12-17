@@ -13,19 +13,29 @@ function Get-HarnessScriptBlock {
     [OutputType([scriptblock])]
     param([Parameter(Mandatory)][string[]]$Path)
     foreach ($file in $Path) {
-        $text = [IO.File]::ReadAllText($file)
-        $known = $script:HarnessScriptBlocks[$file]
-        if ($known -and $known.Text -ceq $text) {
-            $known.Block
-            continue
+        $key = [IO.Path]::GetFullPath($file)
+        $text = [IO.File]::ReadAllText($key)
+        if ($script:HarnessScriptBlocks.Contains($key)) {
+            $known = $script:HarnessScriptBlocks[$key]
+            if ($known -and $known.Text -ceq $text) {
+                $script:HarnessScriptBlocks.Remove($key)
+                $script:HarnessScriptBlocks[$key] = $known
+                $known.Block
+                continue
+            }
+            $script:HarnessScriptBlocks.Remove($key)
         }
         $tokens = $errors = $null
-        $ast = [Management.Automation.Language.Parser]::ParseInput($text, $file, [ref]$tokens, [ref]$errors)
+        $ast = [Management.Automation.Language.Parser]::ParseInput($text, $key, [ref]$tokens, [ref]$errors)
         if ($errors.Count) {
             throw [Management.Automation.ParseException]::new($errors)
         }
         $block = $ast.GetScriptBlock()
-        $script:HarnessScriptBlocks[$file] = @{ Text = $text; Block = $block }
+        $limit = [Math]::Max(1, [int]$script:HarnessScriptBlockLimit)
+        while ($script:HarnessScriptBlocks.Count -ge $limit) {
+            $script:HarnessScriptBlocks.RemoveAt(0)
+        }
+        $script:HarnessScriptBlocks[$key] = @{ Text = $text; Block = $block }
         $block
     }
 }

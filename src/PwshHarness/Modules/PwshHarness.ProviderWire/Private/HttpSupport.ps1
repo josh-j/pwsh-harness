@@ -1,6 +1,23 @@
 #Requires -Version 7.6
 $script:HttpClient = $null
 $script:HttpRedirect = $true
+function Get-OpenAIRequestApiKey {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param($Config, [uri]$Uri, [Security.SecureString]$SecureKey, [scriptblock]$SavedKeyReader)
+    try {
+        return (Get-OpenAIApiKey -Config $Config -SecureKey $SecureKey -SavedKeyReader $SavedKeyReader)
+    }
+    catch {
+        $message = $_.Exception.GetBaseException().Message
+        # Loopback gateways (Ollama, llama.cpp, vLLM, LM Studio) may run without an API key;
+        # explicit SecretName failures and non-loopback HTTP/missing-credential errors still throw.
+        if ($Uri -and $Uri.IsLoopback -and $message.StartsWith('Supply -ApiKey ', [StringComparison]::Ordinal)) {
+            return ''
+        }
+        throw
+    }
+}
 function Get-OpenAIHttpClient {
     # One pooled client keeps the gateway connection warm between agent steps, as other harnesses do.
     # Each request still carries its own credential header, cancellation and timeout; nothing is set on the client.
@@ -342,7 +359,7 @@ function Complete-OpenAIGenerationUsage {
     [CmdletBinding()]
     param($Client, [string]$BaseUrl, [string]$Key, $Observations, $Context)
     $origin = $null
-    if (-not [uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$origin) -or $origin.Scheme -cne 'https' -or $origin.Host -ne 'openrouter.ai') {
+    if (-not $Key -or -not [uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$origin) -or $origin.Scheme -cne 'https' -or $origin.Host -ne 'openrouter.ai') {
         return
     }
     foreach ($observation in @($Observations | Where-Object { -not $_.Usage -and $_.GenerationIds -and $_.GenerationIds.Count })) {

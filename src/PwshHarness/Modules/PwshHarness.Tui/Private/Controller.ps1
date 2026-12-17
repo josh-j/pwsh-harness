@@ -3,6 +3,17 @@ function Invoke-TuiFrontend {
     [CmdletBinding()]
     param($HarnessHost, $Session, $View, $Terminal, [scriptblock]$RendererOverride, [bool]$LineMode = $false)
     $View.Commands = @($HarnessHost.Commands.List())
+    $View.PathCandidates = { Invoke-HarnessService -Harness $HarnessHost -Name 'workspace.completion' -Arguments @([string]$Session.Config.ContextPath, 0) }.GetNewClosure()
+    $View.CommandCompleter = {
+        param([string]$Name, [string]$Arguments)
+        if ($HarnessHost -and $HarnessHost.Commands -and $HarnessHost.Commands.PSObject.Methods['Complete']) {
+            @($HarnessHost.Commands.Complete($Name, $Arguments, $Session))
+        }
+        else {
+            @()
+        }
+    }.GetNewClosure()
+    Import-TuiHistory -View $View -Session $Session
     $subscriptions = [Collections.Generic.List[object]]::new()
     $update = ${function:Update-TuiSessionView}
     $setAgentView = ${function:Set-TuiAgentView}
@@ -59,6 +70,18 @@ function Invoke-TuiFrontend {
                 }
             }
         }.GetNewClosure()
+        if ($LineMode) {
+            # Line mode shows a prompt's attached images as labels, as the transcript does.
+            $name = 'view-images-' + [guid]::NewGuid().ToString('N')
+            $imageLabel = ${function:Get-HarnessImageLabel}
+            $HarnessHost.Events.Subscribe('TurnStarted', $name, {
+                    param($payload)
+                    if ($payload.SessionId -ceq $Session.SessionId -and (& $hasProperty $payload 'Images')) {
+                        $Terminal.WriteText((@($payload.Images | ForEach-Object { & $imageLabel $_ }) -join "`n") + "`n")
+                    }
+                }.GetNewClosure())
+            $subscriptions.Add(@('TurnStarted', $name))
+        }
         foreach ($eventName in @('ExtensionFaulted', 'ExtensionStatusChanged')) {
             $name = 'view-notice-' + [guid]::NewGuid().ToString('N')
             $HarnessHost.Events.Subscribe($eventName, $name, $showNotice)
@@ -204,11 +227,18 @@ function Invoke-TuiFrontend {
         }
         else {
             $Terminal.Inline = $View.StatusBar.Inline
+            if ($Terminal.PSObject.Properties['Mouse']) {
+                $Terminal.Mouse = $View.StatusBar.Mouse
+            }
             $Terminal.Enter(-not $View.StatusBar.Inline)
             while (-not $View.Quit) {
-                if ($Terminal.Inline -ne $View.StatusBar.Inline) {
+                $mouseChanged = $Terminal.PSObject.Properties['Mouse'] -and $Terminal.Mouse -ne $View.StatusBar.Mouse
+                if ($Terminal.Inline -ne $View.StatusBar.Inline -or $mouseChanged) {
                     $Terminal.Restore()
                     $Terminal.Inline = $View.StatusBar.Inline
+                    if ($Terminal.PSObject.Properties['Mouse']) {
+                        $Terminal.Mouse = $View.StatusBar.Mouse
+                    }
                     $Terminal.Enter(-not $Terminal.Inline)
                     $Terminal.Previous = $null
                     $View.Dirty = $true
@@ -252,6 +282,9 @@ function Invoke-TuiFrontend {
                     elseif ($action -and $action.Action -in @('Review', 'Shortcut')) {
                         Invoke-TuiFrontendShortcut -HarnessHost $HarnessHost -Session $Session -View $View -Terminal $Terminal -Action $action -Pump $pump
                     }
+                    elseif ($action -and $action.Action -ceq 'ExternalEditor') {
+                        $null = Invoke-TuiExternalEditor -View $View -Terminal $Terminal
+                    }
                 }
                 if ($View.Reload -and $View.Reload.Revision -ne $View.InputRevision) {
                     # Idle reloads wait until typing pauses.
@@ -271,8 +304,18 @@ function Invoke-TuiFrontend {
                     $last.Revision = $View.InputRevision; $last.Input = $Terminal.Now()
                 }
                 if (-not (Test-TuiTerminalInput $Terminal)) {
-                    # An idle prompt polls less often (about 5% of a core at 10 ms); typing and live output keep 10 ms.
-                    $Terminal.Wait(($View.Dirty -or $View.SessionView.Busy -or $pendingActions.Count -or $Terminal.Now() - $last.Input -lt 2000) ? 10 : 40)
+                    # Active typing and live output keep 10 ms; idle steps to 40 ms after 2 s and 100 ms after 5 quiet seconds.
+                    $idleMs = $Terminal.Now() - $last.Input
+                    $sleepMs = if ($View.Dirty -or $View.SessionView.Busy -or $pendingActions.Count -or $idleMs -lt 2000) {
+                        10
+                    }
+                    elseif ($idleMs -lt 5000) {
+                        40
+                    }
+                    else {
+                        100
+                    }
+                    $Terminal.Wait($sleepMs)
                 }
             }
         }

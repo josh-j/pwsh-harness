@@ -69,6 +69,7 @@ function Import-EngineExtension {
         }
     }
     $pending = @($manifests.Keys | Sort-Object)
+    $cachedConfigFile = $pending.Count ? (Read-EngineConfigFile -Path (Resolve-EngineConfigPath -Store $Store -Path $Store.ConfigPath)) : $null
     while ($pending.Count) {
         $progress = $false
         foreach ($name in @($pending)) {
@@ -100,10 +101,10 @@ function Import-EngineExtension {
                     $api.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('AgentRuntime', (New-EngineAgentRuntime -Store $Store -Stage $stage -Extension $name)))
                 }
             }
-            foreach ($method in @('CollectContext', 'TestCode', 'AddTranscript', 'GetSession', 'NewSession', 'RestoreResult')) {
+            foreach ($method in @('CollectContext', 'TestCode', 'AddTranscript', 'GetSession', 'NewSession', 'ForkSession', 'RestoreResult')) {
                 $api.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new($method, $Store.Host.PSObject.Methods[$method].Script))
             }
-            Add-EngineHostMethod -Store $Store -Endpoint $api.Commands -Methods @{ Invoke = ${function:Invoke-EngineExtensionCommand} }
+            Add-EngineHostMethod -Store $Store -Endpoint $api.Commands -Methods @{ Invoke = ${function:Invoke-EngineExtensionCommand}; Complete = ${function:Get-EngineHostCommandCompletion} }
             $api.Actions.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Invoke', $Store.Host.Actions.PSObject.Methods['Invoke'].Script))
             $api.Renderers.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Render', $Store.Host.Renderers.PSObject.Methods['Render'].Script))
             $sourceHash = ''
@@ -155,14 +156,15 @@ function Import-EngineExtension {
                     foreach ($key in $stage.Points[$category].Keys) {
                         if ($Store.Points[$category].ContainsKey($key) -and
                             $Store.Points[$category][$key].Extension -ne $Replacing -and
-                            -not ($category -eq 'Settings' -and $Store.Points.Settings[$key].Extension -eq '<engine>')) {
+                            -not ($category -eq 'Settings' -and $Store.Points.Settings[$key].Extension -eq '<engine>') -and
+                            -not ($category -eq 'Commands' -and $Store.Points.Commands[$key]['Yields'] -eq $true)) {
                             throw "Duplicate $category registration '$key'."
                         }
                     }
                 }
                 $declarations = Get-EnginePointCandidate -Store $Store -Category Settings -Replacing $Replacing -Added $stage.Points.Settings
                 $providers = Get-EnginePointCandidate -Store $Store -Category Providers -Replacing $Replacing -Added $stage.Points.Providers
-                $config = Resolve-EngineSetting -Store $Store -Parameters @{} -Path $Store.ConfigPath -Declarations $declarations -Providers $providers
+                $config = Resolve-EngineSetting -Store $Store -Parameters @{} -Path $Store.ConfigPath -Declarations $declarations -Providers $providers -FileData $cachedConfigFile
                 if ($sourceHash -and (Get-EngineExtensionHash $record.Directory) -cne $sourceHash) {
                     throw 'Extension source changed during load.'
                 }
@@ -204,11 +206,7 @@ function Import-EngineExtension {
             }
             catch {
                 if ($module) {
-                    $child = & $module { Get-Variable EntryModule -ValueOnly -Scope Script -ErrorAction Ignore }
-                    if ($child) {
-                        Remove-Module $child -ErrorAction Ignore
-                    }
-                    Remove-Module $module -ErrorAction Ignore
+                    Remove-EngineModule $module
                 }
                 # Only modules the failed entry brought in from its own directory go; the shared harness modules and anything the host imported stay.
                 $extensionRoot = [IO.Path]::GetFullPath($record.Directory).TrimEnd('/', '\') + [IO.Path]::DirectorySeparatorChar
@@ -221,6 +219,9 @@ function Import-EngineExtension {
                         continue
                     }
                     Remove-Module $imported -ErrorAction Ignore
+                    if ($imported.ModuleType -eq 'Script') {
+                        Clear-EngineModuleVariable $imported
+                    }
                 }
                 if ([object]::ReferenceEquals($_.Exception.GetBaseException().Data['CoreConfiguration'], $Store.CoreFaultMarker)) {
                     throw
@@ -237,5 +238,98 @@ function Import-EngineExtension {
             }
             break
         }
+    }
+}
+function Resolve-EngineOptionalExtensionPath {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param($Store, [string[]]$Names, [string]$Root = '')
+    $roots = [Collections.Generic.List[string]]::new()
+    $seenRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::FromComparison((Get-HarnessPathComparison)))
+    $addCandidate = {
+        param([string]$Candidate)
+        if (-not $Candidate) {
+            return
+        }
+        $optional = [IO.Path]::Combine($Candidate, 'extensions', 'optional')
+        if ([IO.Directory]::Exists($optional)) {
+            $full = Resolve-EnginePhysicalPath $optional
+            if ($seenRoots.Add($full)) {
+                $roots.Add($full)
+            }
+        }
+    }
+    if ($Root) {
+        $resolvedRoot = Resolve-HarnessFileSystemPath -Path $Root -Purpose 'optional extensions root'
+        & $addCandidate $resolvedRoot
+        if ([IO.Directory]::Exists($resolvedRoot)) {
+            $physicalRoot = Resolve-EnginePhysicalPath $resolvedRoot
+            if ($seenRoots.Add($physicalRoot)) {
+                $roots.Add($physicalRoot)
+            }
+        }
+    }
+    if ($Store.BuiltinDirectory -and [IO.Directory]::Exists($Store.BuiltinDirectory)) {
+        $cursor = [IO.Path]::GetFullPath($Store.BuiltinDirectory)
+        for ($depth = 0; $depth -lt 5 -and $cursor; $depth++) {
+            & $addCandidate $cursor
+            $parent = [IO.Path]::GetDirectoryName($cursor)
+            if (-not $parent -or $parent -eq $cursor) {
+                break
+            }
+            $cursor = $parent
+        }
+    }
+    if ($Store.ConfigDirectory) {
+        & $addCandidate $Store.ConfigDirectory
+    }
+    $resolved = [Collections.Generic.List[string]]::new()
+    $seenNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($rawName in @($Names)) {
+        $name = [string]$rawName
+        if (-not $name -or -not $seenNames.Add($name)) {
+            continue
+        }
+        if ($name -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}$') {
+            Write-EngineFault -Store $Store -Extension $name -Point 'optional-extension' -Failure "Invalid optional extension name '$name'."
+            continue
+        }
+        $found = ''
+        foreach ($optionalRoot in $roots) {
+            $candidate = [IO.Path]::Combine($optionalRoot, $name)
+            $manifest = [IO.Path]::Combine($candidate, 'extension.psd1')
+            if ([IO.Directory]::Exists($candidate) -and [IO.File]::Exists($manifest)) {
+                $physical = Resolve-EnginePhysicalPath $candidate
+                $relative = [IO.Path]::GetRelativePath($optionalRoot, $physical)
+                if (-not [IO.Path]::IsPathRooted($relative) -and $relative -ne '..' -and $relative -notmatch '^\.\.[/\\]') {
+                    $found = $physical
+                    break
+                }
+            }
+        }
+        if ($found) {
+            $resolved.Add($found)
+        }
+        else {
+            Write-EngineFault -Store $Store -Extension $name -Point 'optional-extension' -Failure "Optional extension '$name' was not found under extensions/optional."
+        }
+    }
+    return , $resolved.ToArray()
+}
+function Import-EngineOptionalExtension {
+    [CmdletBinding()]
+    param($Store, [string[]]$Names = @(), [string]$Root = '')
+    Assert-EngineHostActive $Store
+    $requested = @($Names).Count ? @($Names) : @($Store.Config['Extensions.Optional'])
+    if (-not $requested.Count) {
+        return
+    }
+    $toLoad = @($requested | Where-Object { $_ -and -not $Store.Loaded.ContainsKey($_) })
+    if (-not $toLoad.Count) {
+        return
+    }
+    $paths = Resolve-EngineOptionalExtensionPath -Store $Store -Names $toLoad -Root $Root
+    if ($paths.Count) {
+        Import-EngineExtension -Store $Store -Paths $paths
     }
 }

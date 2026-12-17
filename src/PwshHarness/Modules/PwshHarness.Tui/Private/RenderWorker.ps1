@@ -40,7 +40,13 @@ function Assert-TuiSafeFrameRow {
             throw 'Renderer returned an oversized row.'
         }
         foreach ($segment in $row.Segments) {
-            if ($segment.Text -isnot [string] -or $segment.Color -notin @('Default', 'Black', 'Red', 'Green', 'Yellow', 'Blue', 'Magenta', 'Cyan', 'White', 'BrightBlack', 'BrightRed', 'BrightGreen', 'BrightYellow', 'BrightBlue', 'BrightMagenta', 'BrightCyan', 'BrightWhite') -or
+            $style = $segment.PSObject.Properties['Style'] ? $segment.Style : ''
+            $bg = $segment.PSObject.Properties['Background'] ? $segment.Background : ''
+            $url = $segment.PSObject.Properties['Url'] ? $segment.Url : ''
+            if ($segment.Text -isnot [string] -or -not $script:TuiColors.Contains([string]$segment.Color) -or
+                $style -isnot [string] -or -not $script:TuiStyles.Contains($style) -or
+                $bg -isnot [string] -or ($bg -and -not $script:TuiColors.Contains($bg)) -or
+                $url -isnot [string] -or ($url -and -not (Test-TuiSafeLinkUrl -Url $url)) -or
                 $segment.Text.Contains("`n") -or -not [string]::Equals($segment.Text, (ConvertTo-HarnessSafeText $segment.Text), [StringComparison]::Ordinal)) {
                 throw 'Renderer returned unsafe segments.'
             }
@@ -62,6 +68,9 @@ function Copy-TuiRenderState {
         $projection = [pscustomobject]@{ Role = $record.Role; Text = $record.Text }
         if ($record.Role -eq 'run') {
             $projection | Add-Member NoteProperty Metadata @{ ExitCode = (Get-TuiRenderRecordExitCode $record) }
+        }
+        elseif ($record.Role -like 'tool-*' -and $record.Role -ne 'tool-detail') {
+            $projection | Add-Member NoteProperty Diff (Get-TuiRenderRecordDiff $record)
         }
         $copy.SessionView.Records.Add($projection)
     }
@@ -93,13 +102,15 @@ function Invoke-TuiRenderWarmup {
     }
     $count = $View.SessionView.Records.Count + [int]$View.SessionView.Busy
     $changed = -not $cache.Transcript -or $cache.Width -ne $Width -or -not (Test-TuiRenderHighlighter $cache $View) -or
-    $cache.Ascii -ne $View.StatusBar.Ascii -or $cache.Expanded -ne $View.Panels.ExpandTools -or $cache.Busy -ne $View.SessionView.Busy -or
+    $cache.Ascii -ne $View.StatusBar.Ascii -or (Get-TuiDisplayValue -Value $cache -Name CodeGutter -Default $true) -ne $View.StatusBar.CodeGutter -or
+    $cache.Expanded -ne $View.Panels.ExpandTools -or $cache.Busy -ne $View.SessionView.Busy -or
     $cache.PreviewLines -ne $View.StatusBar.ToolPreviewLines -or $cache.Sources.Count -ne $count -or
     -not [string]::Equals($cache.LayoutKey, (Get-TuiRenderLayoutKey $View $Height), [StringComparison]::Ordinal)
     if (-not $changed) {
         for ($i = 0; $i -lt $View.SessionView.Records.Count; $i++) {
             if (-not [string]::Equals($cache.Sources[$i].Text, $View.SessionView.Records[$i].Text, [StringComparison]::Ordinal) -or
                 -not [string]::Equals($cache.Sources[$i].Role, $View.SessionView.Records[$i].Role, [StringComparison]::Ordinal) -or
+                (Get-TuiDisplayValue -Value $cache.Sources[$i] -Name Diff -Default $false) -ne (Get-TuiRenderRecordDiff $View.SessionView.Records[$i]) -or
                 ($View.SessionView.Records[$i].Role -eq 'run' -and (Get-TuiDisplayValue -Value $cache.Sources[$i] -Name ExitCode -Default 0) -ne (Get-TuiRenderRecordExitCode $View.SessionView.Records[$i]))) {
                 $changed = $true; break
             }

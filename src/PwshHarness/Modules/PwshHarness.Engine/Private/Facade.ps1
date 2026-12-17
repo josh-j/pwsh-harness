@@ -1,6 +1,6 @@
 #Requires -Version 7.6
 function New-EngineFacade {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Extension', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Extension', Justification = 'Captured by GetNewClosure() script methods on the returned facade.')]
     [CmdletBinding()]
     param($Store, $Target, [string]$Extension = '<host>', [switch]$ReadCredentials, [switch]$Builtin, [string[]]$GatewayOrigins = @())
     $isHost = [object]::ReferenceEquals($Store, $Target)
@@ -20,14 +20,20 @@ function New-EngineFacade {
     $writeAtomic = ${function:Write-HarnessAtomicFile}
     $secretName = ${function:Test-HarnessSecretName}
     $newTool = ${function:New-EngineAgentToolEntry}
+    $newCodeIntel = ${function:New-EngineCodeIntelligenceEntry}
+    $resolveCodeIntel = ${function:Resolve-EngineCodeIntelligence}
+    $invokeCodeIntel = ${function:Invoke-EngineCodeIntelligence}
+    $newAdapter = ${function:New-EnginePlatformAdapterEntry}
+    $getAdapter = ${function:Get-EnginePlatformAdapter}
+    $invokeAdapter = ${function:Invoke-EnginePlatformAdapter}
     $facade = [pscustomobject]@{}
     if ($Builtin) {
         $facade.PSObject.Properties.Add([Management.Automation.PSScriptProperty]::new('Clock', { $Store.Clock }.GetNewClosure()))
     }
     foreach ($category in @('Providers', 'RequestMiddleware', 'ResponseProcessors', 'Critics', 'Fixers', 'TokenEstimators', 'RepairPolicies', 'Commands', 'Actions',
-            'Services', 'Examples', 'SamplingPolicies', 'QueryExpanders', 'Chunkers', 'Retrievers', 'Embedders', 'HistoryCompactors', 'ContextSources', 'Renderers', 'Highlighters', 'TargetProfiles', 'Languages', 'AgentTools', 'RunPolicies')) {
-        # Services and run policies (which steer the model with host-authored messages) are for the host and built-in extensions.
-        if ($category -in @('Services', 'RunPolicies') -and -not ($isHost -or $Builtin)) {
+            'Services', 'Examples', 'SamplingPolicies', 'QueryExpanders', 'Chunkers', 'Retrievers', 'Embedders', 'HistoryCompactors', 'ContextSources', 'Renderers', 'Highlighters', 'TargetProfiles', 'Languages', 'AgentTools', 'RunPolicies', 'CodeIntelligence', 'PlatformAdapters')) {
+        # Services are for the host and built-in extensions. Non-builtin run policies require explicit Policy trust grants and run only at BeforeTool/AfterTool.
+        if ($category -ceq 'Services' -and -not ($isHost -or $Builtin)) {
             continue
         }
         $endpoint = [pscustomobject]@{}
@@ -70,13 +76,6 @@ function New-EngineFacade {
                         $entry.RequiresConfirmation = [bool]$Option
                         $entry.Review = $Review
                     }
-                    elseif ($point -eq 'Commands') {
-                        $entry.Description = [string]$Option
-                        $entry.Usage = $Description
-                        if (-not $entry.Usage -and $entry.Description -match ('/' + [regex]::Escape($Name) + '\s+[^.]+')) {
-                            $entry.Usage = $Matches[0]
-                        }
-                    }
                     elseif ($point -eq 'Highlighters') {
                         if ($Handler -isnot [scriptblock]) {
                             throw 'Highlighters require a stateless scriptblock.'
@@ -96,6 +95,10 @@ function New-EngineFacade {
                     elseif ($point -eq 'TargetProfiles') {
                         $entry.Value = New-HarnessFrozen $Handler
                         $entry.Handler = $null
+                    }
+                    elseif ($point -eq 'RunPolicies') {
+                        $entry.Order = [int]$Option
+                        $entry.Builtin = [bool]($isHost -or $Builtin)
                     }
                     else {
                         $entry.Order = [int]$Option
@@ -146,6 +149,84 @@ function New-EngineFacade {
                             throw 'Duplicate agent tool registration.'
                         }
                         $Target.Points.AgentTools[$entry.Name] = $entry
+                    }.GetNewClosure()))
+        }
+        if ($category -ceq 'Commands') {
+            $endpoint.PSObject.Methods.Remove('Add')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Add', {
+                        param([string]$Name, [object]$Handler, [string]$Description = '', [string]$Usage = '', [scriptblock]$Completer = $null)
+                        & $assertActive $Store
+                        if (-not $Name) {
+                            throw 'Registration name is required.'
+                        }
+                        $resolvedUsage = $Usage
+                        if (-not $resolvedUsage -and $Description -match ('/' + [regex]::Escape($Name) + '\s+[^.]+')) {
+                            $resolvedUsage = $Matches[0]
+                        }
+                        $entry = @{
+                            Category    = 'Commands'
+                            Language    = '*'
+                            Name        = $Name
+                            Handler     = $Handler
+                            Extension   = $Extension
+                            Order       = 100
+                            Description = $Description
+                            Setting     = ''
+                            Usage       = $resolvedUsage
+                            Completer   = $Completer
+                        }
+                        if ($Target -ne $Store -and $Target.Points.Commands.ContainsKey($Name)) {
+                            throw "Duplicate Commands registration '$Name'."
+                        }
+                        $Target.Points.Commands[$Name] = $entry
+                    }.GetNewClosure()))
+        }
+        if ($category -ceq 'Commands' -and $isHost) {
+            # User prompt-file commands yield their name to any extension command loaded later; other host commands never do.
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('AddYielding', {
+                        param([string]$Name, [scriptblock]$Handler, [string]$Description = '', [string]$Usage = '', [scriptblock]$Completer = $null)
+                        $this.Add($Name, $Handler, $Description, $Usage, $Completer)
+                        $Store.Points.Commands[$Name].Yields = $true
+                    }.GetNewClosure()))
+        }
+        if ($category -ceq 'CodeIntelligence') {
+            $endpoint.PSObject.Methods.Remove('Add')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Add', {
+                        param([string]$Name, [string[]]$Languages, [Collections.IDictionary]$Handlers, [int]$Order = 100)
+                        & $assertActive $Store
+                        $entry = & $newCodeIntel -Name $Name -Languages $Languages -Handlers $Handlers -Order $Order -Extension $Extension
+                        if ($Target -ne $Store -and $Target.Points.CodeIntelligence.ContainsKey($Name)) {
+                            throw "Duplicate CodeIntelligence registration '$Name'."
+                        }
+                        $Target.Points.CodeIntelligence[$Name] = $entry
+                    }.GetNewClosure()))
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Resolve', {
+                        param([string]$PathOrLanguage, [string]$Capability)
+                        & $resolveCodeIntel -Store $Store -PathOrLanguage $PathOrLanguage -Capability $Capability
+                    }.GetNewClosure()))
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Invoke', {
+                        param([string]$PathOrLanguage, [string]$Capability, [object[]]$Arguments = @())
+                        & $invokeCodeIntel -Store $Store -PathOrLanguage $PathOrLanguage -Capability $Capability -Arguments $Arguments
+                    }.GetNewClosure()))
+        }
+        if ($category -ceq 'PlatformAdapters') {
+            $endpoint.PSObject.Methods.Remove('Add')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Add', {
+                        param([string]$Kind, [string]$Name, [Collections.IDictionary]$Adapter, [int]$Order = 100)
+                        & $assertActive $Store
+                        $entry = & $newAdapter -Kind $Kind -Name $Name -Adapter $Adapter -Order $Order -Extension $Extension
+                        if ($Target -ne $Store -and $Target.Points.PlatformAdapters.ContainsKey($entry.Key)) {
+                            throw "Duplicate PlatformAdapters registration '$($entry.Key)'."
+                        }
+                        $Target.Points.PlatformAdapters[$entry.Key] = $entry
+                    }.GetNewClosure()))
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Get', {
+                        param([string]$Kind, [string]$Name)
+                        & $getAdapter -Store $Store -Kind $Kind -Name $Name
+                    }.GetNewClosure()))
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Invoke', {
+                        param([string]$Kind, [string]$Name, [string]$Operation, [object[]]$Arguments = @())
+                        & $invokeAdapter -Store $Store -Kind $Kind -Name $Name -Operation $Operation -Arguments $Arguments
                     }.GetNewClosure()))
         }
         $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Contains', { param($Name) $Store.Points[$point].ContainsKey($Name) }.GetNewClosure()))
@@ -277,6 +358,33 @@ function New-EngineFacade {
                         $Store.Points.TargetProfiles[$Store.SelectedTarget].Value
                     }.GetNewClosure()))
         }
+        if ($category -ceq 'CodeIntelligence') {
+            $endpoint.PSObject.Methods.Remove('List')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('List', {
+                        @($Store.Points.CodeIntelligence.Values | Sort-Object Order, Name | ForEach-Object {
+                                New-HarnessFrozen ([pscustomobject]@{
+                                        Name         = $_.Name
+                                        Extension    = $_.Extension
+                                        Languages    = [string[]]$_.Languages
+                                        Capabilities = [string[]]$_.Capabilities
+                                        Order        = $_.Order
+                                    })
+                            })
+                    }.GetNewClosure()))
+        }
+        if ($category -ceq 'PlatformAdapters') {
+            $endpoint.PSObject.Methods.Remove('Contains')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Contains', {
+                        param([string]$KindOrKey, [string]$Name = '')
+                        $key = $Name ? "$KindOrKey/$Name" : $KindOrKey
+                        $Store.Points.PlatformAdapters.ContainsKey($key)
+                    }.GetNewClosure()))
+            $endpoint.PSObject.Methods.Remove('List')
+            $endpoint.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('List', {
+                        param([string]$Kind = '')
+                        & $getAdapter -Store $Store -Kind $Kind
+                    }.GetNewClosure()))
+        }
         $facade.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new($category, $endpoint))
     }
     $events = [pscustomobject]@{}
@@ -342,6 +450,12 @@ function New-EngineFacade {
                 & $publish $Store Notice @{ SessionId = $SessionId; Kind = $Kind; Text = $Text; Data = $Data } $Target
             }.GetNewClosure()))
     $facade.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('Events', $events))
+    $protectedAgentSettings = @(
+        'Autonomy', 'Agent.Enabled', 'Agent.MaxSteps', 'Agent.MaxToolCalls', 'Agent.MaxRunSeconds',
+        'Agent.MaxTotalTokens', 'Agent.MaxCost', 'Agent.InputTokenBudget', 'Agent.CompactTokens',
+        'Agent.MaxFileBytes', 'Agent.MaxReadBytes', 'Agent.MaxCaptureBytes',
+        'Agent.CommandTimeoutSeconds', 'Agent.StreamIdleSeconds', 'Agent.RequestTimeoutSeconds', 'Agent.RetryCount'
+    )
     $settings = [pscustomobject]@{}
     $settings.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Declare', {
                 param([string]$Name, [type]$Type, [object]$Default, [scriptblock]$Validator = $null, [string]$Env = '')
@@ -349,7 +463,7 @@ function New-EngineFacade {
                 if ((& $secretName $Name)) {
                     throw 'Secret settings are prohibited.'
                 }
-                if (-not $isHost -and ($Name -eq 'Autonomy' -or $Name -like 'Agent.*')) {
+                if (-not $isHost -and $Name -in $protectedAgentSettings) {
                     throw 'Agent authority settings are owned by the host.'
                 }
                 if ($Target -ne $Store -and $Target.Points.Settings.ContainsKey($Name)) {

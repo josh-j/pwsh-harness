@@ -35,33 +35,63 @@ function Add-EngineAgentFailureUsage {
     param($Loop, $Cause)
     # Charged once per failure, whichever of the sub-agent or run handlers meets it first.
     if ($Cause.Data.Contains('Usage') -and -not $Cause.Data['UsageCharged']) {
-        Add-EngineUsage $Loop.Turn.Session.Usage $Cause.Data['Usage']
-        Add-EngineUsage $Loop.Turn.Usage $Cause.Data['Usage']
-        $Loop.ChargedTokens += Get-EngineAgentUsageAdjustment -Usage $Cause.Data['Usage'] -Attempts $Cause.Data['ProviderAttempts'] -Reservation $Loop.Reservation
+        $adjustment = Get-EngineAgentUsageAdjustment -Usage $Cause.Data['Usage'] -Attempts $Cause.Data['ProviderAttempts'] -Reservation $Loop.Reservation
+        $target = $Loop['Parent'] ? $Loop.Parent : $Loop
+        $lock = $Loop['BudgetLock']
+        if ($null -ne $lock) {
+            [Threading.Monitor]::Enter($lock)
+            try {
+                Add-EngineUsage $Loop.Turn.Session.Usage $Cause.Data['Usage']
+                Add-EngineUsage $Loop.Turn.Usage $Cause.Data['Usage']
+                $target.ChargedTokens += $adjustment
+                $Loop.ChargedTokens = $target.ChargedTokens
+                if ($Loop['Parent'] -and $null -ne $Cause.Data['Usage'] -and $null -ne $Cause.Data['Usage'].Cost) {
+                    $deltaCost = ConvertTo-HarnessDecimal $Cause.Data['Usage'].Cost
+                    $target.DelegateCost += $deltaCost
+                    $Loop.TrackedDelegateCost += $deltaCost
+                }
+            }
+            finally {
+                [Threading.Monitor]::Exit($lock)
+            }
+        }
+        else {
+            Add-EngineUsage $Loop.Turn.Session.Usage $Cause.Data['Usage']
+            Add-EngineUsage $Loop.Turn.Usage $Cause.Data['Usage']
+            $Loop.ChargedTokens += $adjustment
+        }
         $Cause.Data['UsageCharged'] = $true
     }
 }
-# The timing of the run that is advancing now; runs advance one at a time.
-$script:EngineAgentTiming = $null
 function Enter-EngineAgentTiming {
     # Exclusive wall time by activity for the advancing run: each switch charges the time since the last switch to
     # the activity it leaves, so activities never overlap. Returns that activity for the caller to restore.
     [CmdletBinding()]
-    param([string]$Name)
-    $timing = $script:EngineAgentTiming
-    if (-not $timing) {
+    param($Timing, [string]$Name)
+    if (-not $Timing) {
         return ''
     }
-    $now = [Diagnostics.Stopwatch]::GetTimestamp()
-    $previous = $timing.Current
-    $timing.Ticks[$previous] = [long]$timing.Ticks[$previous] + ($now - $timing.Mark)
-    if ($previous -ceq 'Frontend' -and $Name -cin @('Request', 'DelegateRequest', 'Tool', 'DelegateTool', 'Context', 'DelegateContext', 'RetryWait')) {
-        # Display pumped from inside a wait mostly overlaps it: the run is longer only by the render in progress
-        # when the wait ends.
-        $timing.FrontendInWaits = [long]$timing.FrontendInWaits + ($now - $timing.Mark)
+    $lock = $Timing['Lock']
+    if ($null -ne $lock) {
+        [Threading.Monitor]::Enter($lock)
     }
-    $timing.Mark = $now; $timing.Current = $Name
-    $previous
+    try {
+        $now = [Diagnostics.Stopwatch]::GetTimestamp()
+        $previous = $Timing.Current
+        $Timing.Ticks[$previous] = [long]$Timing.Ticks[$previous] + ($now - $Timing.Mark)
+        if ($previous -ceq 'Frontend' -and $Name -cin @('Request', 'DelegateRequest', 'Tool', 'DelegateTool', 'Context', 'DelegateContext', 'RetryWait')) {
+            # Display pumped from inside a wait mostly overlaps it: the run is longer only by the render in progress
+            # when the wait ends.
+            $Timing.FrontendInWaits = [long]$Timing.FrontendInWaits + ($now - $Timing.Mark)
+        }
+        $Timing.Mark = $now; $Timing.Current = $Name
+        $previous
+    }
+    finally {
+        if ($null -ne $lock) {
+            [Threading.Monitor]::Exit($lock)
+        }
+    }
 }
 function Get-EngineAgentTiming {
     # Seconds per activity. Loop is the run's own step work; Waiting is time outside any advance, such as approvals.
@@ -79,9 +109,9 @@ function Get-EngineAgentTiming {
     $seconds
 }
 function New-EngineAgentRuntime {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Extension', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Stage', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Kept for signature parity with its sibling constructors; removal is tracked in ROADMAP.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Extension', Justification = 'Captured by GetNewClosure() script methods on the returned agent runtime facade.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Stage', Justification = 'Captured by GetNewClosure() script methods on the returned agent runtime facade.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Store', Justification = 'Captured by GetNewClosure() script methods on the returned agent runtime facade.')]
     [CmdletBinding()]
     param($Store, $Stage, [string]$Extension)
     $transition = ${function:Invoke-EngineOperationTransition}
@@ -119,8 +149,18 @@ function New-EngineAgentRuntime {
     }.GetNewClosure()
     $delegate = ${function:Invoke-EngineAgentDelegate}
     $api | Add-Member ScriptMethod Delegate {
-        param($Context, [string]$Task, [string]$Instructions, [string[]]$ToolNames, [int]$MaxSteps)
-        & $delegate $Store $Context $Task $Instructions $ToolNames $MaxSteps
+        # Evidence: call IDs of earlier results whose text, as the parent received it, the sub-agent's brief carries.
+        param($Context, [string]$Task, [string]$Instructions, [string[]]$ToolNames, [int]$MaxSteps, [string[]]$Evidence = @())
+        & $delegate $Store $Context $Task $Instructions $ToolNames $MaxSteps $Evidence
+    }.GetNewClosure()
+    $evidence = ${function:Get-EngineAgentEvidence}
+    $api | Add-Member ScriptMethod Recall {
+        # The text an earlier result of this conversation gave the model, as first returned; null when it is not held.
+        # Ambiguous: more than one run used the ID, so no text is returned for it.
+        param($Session, $Lease, [string]$CallId)
+        $null = $Store.Host.AgentControl.AssertRun($Session, $Lease)
+        $item = (& $evidence $Store $Session).Items[$CallId]
+        $item ? [pscustomobject]@{ CallId = $CallId; Tool = $item.Tool; Status = $item.Status; Text = $item.Text; Ambiguous = [bool]$item.Ambiguous } : $null
     }.GetNewClosure()
     $api | Add-Member ScriptMethod Assert {
         param($Session, $Lease)
@@ -145,13 +185,113 @@ function New-EngineAgentRuntime {
     }.GetNewClosure()
     $api
 }
+function New-EngineConfigSnapshot {
+    [CmdletBinding()]
+    param([hashtable]$Config)
+    $snapshot = @{}
+    foreach ($entry in $Config.GetEnumerator()) {
+        $value = $entry.Value
+        $snapshot[$entry.Key] = ($null -eq $value -or $value -is [string] -or $value -is [ValueType] -or $value -is [version]) ? $value : (Copy-EngineConfigValue $value)
+    }
+    $snapshot
+}
+function Test-EngineConfigValueEqual {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param($Left, $Right)
+    if ([object]::ReferenceEquals($Left, $Right)) {
+        return $true
+    }
+    if ($null -eq $Left -or $null -eq $Right) {
+        return $false
+    }
+    if ($Left -is [string]) {
+        return $Right -is [string] -and $Left -ceq $Right
+    }
+    if ($Left -is [ValueType] -or $Left -is [version]) {
+        return $Right.GetType() -eq $Left.GetType() -and $Left.Equals($Right)
+    }
+    if ($Left -is [Collections.IDictionary]) {
+        if ($Right -isnot [Collections.IDictionary] -or $Left.Count -ne $Right.Count) {
+            return $false
+        }
+        foreach ($key in $Left.Keys) {
+            if (-not $Right.Contains($key) -or -not (Test-EngineConfigValueEqual -Left $Left[$key] -Right $Right[$key])) {
+                return $false
+            }
+        }
+        return $true
+    }
+    if ($Left -is [Collections.IList]) {
+        if ($Right -isnot [Collections.IList] -or $Left.Count -ne $Right.Count) {
+            return $false
+        }
+        for ($i = 0; $i -lt $Left.Count; $i++) {
+            if (-not (Test-EngineConfigValueEqual -Left $Left[$i] -Right $Right[$i])) {
+                return $false
+            }
+        }
+        return $true
+    }
+    if ($Left -is [pscustomobject] -and $Right -is [pscustomobject]) {
+        $leftProps = @($Left.PSObject.Properties)
+        $rightProps = @($Right.PSObject.Properties)
+        if ($leftProps.Count -ne $rightProps.Count) {
+            return $false
+        }
+        foreach ($prop in $leftProps) {
+            if (-not $Right.PSObject.Properties[$prop.Name] -or -not (Test-EngineConfigValueEqual -Left $prop.Value -Right $Right.($prop.Name))) {
+                return $false
+            }
+        }
+        return $true
+    }
+    $Left.Equals($Right)
+}
+function Test-EngineConfigSnapshotEqual {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([hashtable]$Snapshot, [hashtable]$Current)
+    if ($null -eq $Current -or $Snapshot.Count -ne $Current.Count) {
+        return $false
+    }
+    foreach ($entry in $Snapshot.GetEnumerator()) {
+        if (-not $Current.ContainsKey($entry.Key)) {
+            return $false
+        }
+        $a = $entry.Value
+        $b = $Current[$entry.Key]
+        if ([object]::ReferenceEquals($a, $b)) {
+            continue
+        }
+        if (-not (Test-EngineConfigValueEqual -Left $a -Right $b)) {
+            return $false
+        }
+    }
+    $true
+}
+function Test-EngineAgentCostExceeded {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param($Loop, [switch]$OrEqual)
+    $rawMax = $Loop.Settings['Agent.MaxCost']
+    if ($null -eq $rawMax -or [double]$rawMax -le 0.0) {
+        return $false
+    }
+    $limit = ConvertTo-HarnessDecimal $rawMax
+    $target = $Loop['Parent'] ? $Loop.Parent : $Loop
+    $baseCost = ($null -ne $target.Turn.Usage.Cost) ? (ConvertTo-HarnessDecimal $target.Turn.Usage.Cost) : 0d
+    $delegateCost = $target.ContainsKey('DelegateCost') ? [decimal]$target.DelegateCost : 0d
+    $total = $baseCost + $delegateCost
+    $OrEqual ? ($total -ge $limit) : ($total -gt $limit)
+}
 function Assert-EngineAgentDispatch {
     [CmdletBinding()]
     param($Store, $Loop)
     $null = $Store.Host.AgentControl.AssertRun($Loop.Turn.Session, $Loop.Lease)
     Assert-EngineAuditAdmission $Loop.Turn.Session
     if ($Loop.Turn.Session.Config.'Agent.MaxSteps' -ne $Loop.Settings.'Agent.MaxSteps' -or
-        $Loop.Config -cne ($Loop.Turn.Session.Config | ConvertTo-Json -Depth 30 -Compress)) {
+        -not (Test-EngineConfigSnapshotEqual -Snapshot $Loop.ConfigSnapshot -Current $Loop.Turn.Session.Config)) {
         throw [OperationCanceledException]::new('Agent settings changed during the run.')
     }
 }
@@ -160,12 +300,17 @@ function Add-EngineAgentRequestReservation {
     [CmdletBinding()]
     param($Store, $Loop, [string]$WireBody = '', [switch]$Retry)
     Assert-EngineAgentDispatch $Store $Loop
-    if (-not $WireBody -and -not $Retry -and $Loop.Steps -ge $Loop.Settings.'Agent.MaxSteps') {
+    $target = $Loop['Parent'] ? $Loop.Parent : $Loop
+    $lock = $Loop['BudgetLock']
+    if (-not $WireBody -and (Test-EngineAgentCostExceeded -Loop $Loop -OrEqual)) {
+        $Loop.StopReason = 'CostLimit'; throw 'Agent cost limit reached.'
+    }
+    if (-not $WireBody -and -not $Retry -and $target.Steps -ge $Loop.Settings.'Agent.MaxSteps') {
         $Loop.StopReason = 'StepLimit'; throw 'Agent step limit reached.'
     }
     $request = $Loop.Turn.Request
     $inputTokens = if ($WireBody) {
-        Get-EngineTokenEstimate -Store $Store -Text $WireBody -Config $request.Config
+        Get-EngineWireTokenEstimate -Store $Store -Request $request -Text $WireBody
     }
     else {
         # Before the provider builds its body, count what it will send, as packing does: each message's provider-visible
@@ -178,6 +323,7 @@ function Add-EngineAgentRequestReservation {
             }
         }
         $visible = @($request.Messages | ForEach-Object { @{ Role = $_.Role; Content = $_.Content } })
+        $overhead += $script:ImageTokenEstimate * @($request.Messages | ForEach-Object { $_.PSObject.Properties['Images'] ? $_.Images : @() }).Count
         $overhead + (Get-EngineTokenEstimate -Store $Store -Text (($visible, $request.AgentTools) | ConvertTo-Json -Depth 40 -Compress) -Config $request.Config)
     }
     if ($inputTokens -gt $request.InputBudget.Limit) {
@@ -186,25 +332,43 @@ function Add-EngineAgentRequestReservation {
         throw "The agent request needs about $inputTokens input tokens with tool schemas and wire framing; the input budget allows $($request.InputBudget.Limit). Raise $setting for your gateway or start a narrower task. No request was sent."
     }
     if ($WireBody) {
-        $request | Add-Member NoteProperty WireInputTokens (Get-EngineTokenEstimate -Store $Store -Text $WireBody -Config $request.Config -Uncalibrated) -Force
+        $request | Add-Member NoteProperty WireInputTokens (Get-EngineWireTokenEstimate -Store $Store -Request $request -Text $WireBody -Uncalibrated) -Force
     }
     $reservation = $inputTokens + $request.Config.MaxTokens
     if ($WireBody) {
         $reservation = [Math]::Max(0, $reservation - $Loop.Reservation)
     }
-    if ($Loop.ChargedTokens + $reservation -gt $Loop.Settings.'Agent.MaxTotalTokens') {
-        $Loop.StopReason = 'TokenLimit'; throw 'Agent token limit reached.'
+    if ($null -ne $lock) {
+        [Threading.Monitor]::Enter($lock)
     }
-    $Loop.ChargedTokens += $reservation
-    if ($WireBody) {
-        $Loop.Reservation += $reservation
-        $request | Add-Member NoteProperty LastReservation $Loop.Reservation -Force
-        return
+    try {
+        if (-not $WireBody -and (Test-EngineAgentCostExceeded -Loop $Loop -OrEqual)) {
+            $Loop.StopReason = 'CostLimit'; throw 'Agent cost limit reached.'
+        }
+        if (-not $WireBody -and -not $Retry -and $target.Steps -ge $Loop.Settings.'Agent.MaxSteps') {
+            $Loop.StopReason = 'StepLimit'; throw 'Agent step limit reached.'
+        }
+        if ($target.ChargedTokens + $reservation -gt $Loop.Settings.'Agent.MaxTotalTokens') {
+            $Loop.StopReason = 'TokenLimit'; throw 'Agent token limit reached.'
+        }
+        $target.ChargedTokens += $reservation
+        $Loop.ChargedTokens = $target.ChargedTokens
+        if ($WireBody) {
+            $Loop.Reservation += $reservation
+            $request | Add-Member NoteProperty LastReservation $Loop.Reservation -Force
+            return
+        }
+        if (-not $Retry) {
+            $target.Steps++
+            $Loop.Steps = $target.Steps
+        }
+        $Loop.Reservation = $reservation
     }
-    if (-not $Retry) {
-        $Loop.Steps++
+    finally {
+        if ($null -ne $lock) {
+            [Threading.Monitor]::Exit($lock)
+        }
     }
-    $Loop.Reservation = $reservation
     try {
         Add-EngineTranscript -State $Loop.Turn.Session -Role 'agent-request' -Text '' -Metadata @{ RunId = $Loop.Run.Id; Step = $Loop.Steps; EstimatedTokens = $reservation; Retry = [bool]$Retry }
     }
@@ -399,6 +563,25 @@ function Get-EngineAgentFriction {
         Retries = $friction.Retries; Reminders = $friction.Reminders; Examples = @($friction.Examples); Slow = @($friction.Slow | ForEach-Object { @{} + $_ })
     }
 }
+function Set-EngineAgentModel {
+    # Switches the run's model (FallbackModel, StallModel or resumed switch), re-resolving ModelProfile and inherited
+    # profile defaults/budgets while respecting explicit user overrides and run-level caps.
+    [CmdletBinding()]
+    param($Store, $Loop, [string]$Model, [switch]$UpdateRequest)
+    $turn = $Loop.Turn
+    $updated = Copy-EngineSessionConfig -Store $Store -Config $turn.Config -Parameters @{ Model = $Model }
+    $modelProfile = Get-EngineProfile -Store $Store -Config $updated
+    $updated.InputTokenBudget = Get-EngineAgentInputBudget -Config $updated -ModelProfile $modelProfile
+    $turn.Config = $updated
+    $Loop.ModelSwitched = $true
+    if ($UpdateRequest -and $turn.Request) {
+        $turn.Request.Model = $updated.Model
+        $turn.Request.Config = Copy-EngineConfigValue $updated
+        $turn.Request.Config.TimeoutSeconds = [Math]::Max(1, [Math]::Min($updated.TimeoutSeconds, [int][Math]::Ceiling(($Loop.Run.DeadlineUtc - $Store.Clock.Now()).TotalSeconds)))
+        $turn.Request.Profile = $modelProfile
+        Limit-EngineRequest $turn
+    }
+}
 function Save-EngineAgentResume {
     # The completed steps and counters of a stopped run, which a later run continues. A failed request's step
     # was counted when it was sent but did not complete, so the resumed request takes its number.
@@ -413,13 +596,66 @@ function Save-EngineAgentResume {
         Friction = @{} + (Get-EngineAgentFriction $Loop) + @{ Open = @($Loop.Friction.Open); Signatures = @($Loop.Friction.Signatures) }
         Progress = $progress
         SingleCalls = $Loop.SingleCalls; LastCalls = @($Loop.LastCalls); ToolRepairs = $Loop.ToolRepairs
+        Model = ($Loop['ModelSwitched'] ? [string]$Loop.Turn.Config.Model : ''); Escalated = [bool]$Loop['Escalated']
+    }
+}
+function Save-EngineAgentCheckpoint {
+    # Atomic bounded step-boundary crash checkpoint on disk when Session.Persist is enabled.
+    # Contains base/exchange/recall/policy metadata only: never Auto authority, never secrets.
+    [CmdletBinding()]
+    param($Store, $Loop, [switch]$Failed)
+    $state = $Loop.Turn.Session
+    if (-not $state.Persist -or $Loop['Delegating']) {
+        return
+    }
+    try {
+        $path = Get-EngineCheckpointPath -Config $state.Config -SessionId $state.SessionId
+        $progress = @{} + $Loop.Progress
+        $progress.Seen = @($Loop.Progress.Seen | Select-Object -First 4096)
+        $evidence = @(Export-EngineAgentEvidence -Store $Store -Session $state)
+        $payload = [ordered]@{
+            Version       = 1
+            SessionId     = [string]$state.SessionId
+            SavedUtc      = [datetime]::UtcNow.ToString('o')
+            Prompt        = [string]$Loop.Turn.Prompt
+            RunId         = [string]$Loop.Run.Id
+            Ids           = @($Loop.Ids)
+            TaskTime      = $Loop.Turn.PSObject.Properties['TaskTime'] ? [string]$Loop.Turn.TaskTime : ''
+            Steps         = [Math]::Max(0, [int]$Loop.Steps - [int][bool]$Failed)
+            ToolCalls     = [int]$Loop.ToolCalls
+            ChargedTokens = [long]$Loop.ChargedTokens
+            Policy        = $Loop.PolicyState
+            Friction      = @{} + (Get-EngineAgentFriction $Loop) + @{ Open = @($Loop.Friction.Open); Signatures = @($Loop.Friction.Signatures) }
+            Progress      = $progress
+            SingleCalls   = [int]$Loop.SingleCalls
+            LastCalls     = @($Loop.LastCalls)
+            ToolRepairs   = [int]$Loop.ToolRepairs
+            Model         = ($Loop['ModelSwitched'] ? [string]$Loop.Turn.Config.Model : '')
+            Escalated     = [bool]$Loop['Escalated']
+            BaseMessages  = @(ConvertTo-EngineMessageRecord @($Loop.Turn.BaseMessages | Select-Object -Skip 1))
+            Exchange      = @(ConvertTo-EngineMessageRecord @($Loop.Turn.Exchange.ToArray()))
+            Evidence      = $evidence
+        }
+        $json = $Store.Host.OperationControl.ProtectText($state, ($payload | ConvertTo-Json -Depth 64 -Compress), $false, $true)
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+        if ($bytes.Length -gt 4194304 -and $payload.Evidence.Count) {
+            $payload.Evidence = @()
+            $json = $Store.Host.OperationControl.ProtectText($state, ($payload | ConvertTo-Json -Depth 64 -Compress), $false, $true)
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+        }
+        if ($bytes.Length -le 4194304) {
+            Write-HarnessAtomicFile -Path $path -Bytes $bytes -Private
+        }
+    }
+    catch {
+        Write-EngineFault -Store $Store -Extension '<engine>' -Point 'AgentCheckpoint' -Failure "Step checkpoint failed: $($_.Exception.Message)" -Warning
     }
 }
 function Test-EngineAgentReload {
     # At a step boundary: $true stops the run for a host reload, a string is feedback for the model, otherwise $false.
     [CmdletBinding()]
     param($Store, $Loop)
-    if (-not $Store['ReloadCheck'] -or $Loop['Delegating']) {
+    if (-not $Store['ReloadCheck'] -or $Loop['Delegating'] -or [int]$Loop['ActiveDelegates'] -gt 0) {
         return $false
     }
     if ($Store.AgentTools.Tasks) {
@@ -443,6 +679,10 @@ function ConvertTo-EngineMessageRecord {
                 $item[$name] = $message.$name
             }
         }
+        if ($message.PSObject.Properties['Images']) {
+            # References only: a request copy's base64 Data never reaches resume or replay records.
+            $item.Images = @($message.Images | ForEach-Object { New-HarnessImageReference -Sha256 $_.Sha256 -MediaType $_.MediaType -Length $_.Length -Name $_.Name })
+        }
         if ($message.PSObject.Properties['NativeBatch'] -and $message.NativeBatch) {
             $batch = $message.NativeBatch
             $calls = @($batch.Calls | ForEach-Object { [ordered]@{ Id = $_.Id; Name = $_.Name; Arguments = $_.Arguments } })
@@ -457,7 +697,7 @@ function ConvertFrom-EngineMessageRecord {
     [CmdletBinding()]
     param([object[]]$Records)
     foreach ($item in $Records) {
-        $message = New-HarnessMessage -Role $item.Role -Content $item.Content
+        $message = New-HarnessMessage -Role $item.Role -Content $item.Content -Images @($item['Images'] | Where-Object { $_ })
         if ($item.Contains('NativeBatch')) {
             $batch = $item.NativeBatch
             $calls = @(foreach ($call in $batch.Calls) {
@@ -480,7 +720,7 @@ function Get-EngineAgentReplay {
     # The completed turn's messages as last sent (context, task and exchange). Later turns repeat them
     # byte for byte, so the conversation stays a cached provider prefix instead of a rewritten summary.
     [CmdletBinding()]
-    param($Loop)
+    param($Loop, [object[]]$Tail = @(), [switch]$Interrupted)
     $request = $Loop.Turn.Request
     if (-not $request) {
         return ''
@@ -494,10 +734,17 @@ function Get-EngineAgentReplay {
     if ($start -ge $request.Messages.Count) {
         return ''
     }
-    $saved = @{ Version = 1; Messages = @(ConvertTo-EngineMessageRecord @($request.Messages | Select-Object -Skip $start)); Answer = $Loop.Turn.ResponseText }
-    $answer = New-EngineAgentAssistantMessage -Response $Loop.Turn.Response -Text $Loop.Turn.ResponseText
-    if ($answer.PSObject.Properties['NativeBatch']) {
-        $saved.AnswerMessage = @(ConvertTo-EngineMessageRecord @($answer))[0]
+    $saved = @{ Version = 1; Messages = @(ConvertTo-EngineMessageRecord @(@($request.Messages | Select-Object -Skip $start) + @($Tail))); Answer = $Loop.Turn.ResponseText }
+    if ($Interrupted) {
+        # An interrupted run ends without an answer (a cancel during the first request has no response at all);
+        # the host's note follows its last message.
+        $saved.Remove('Answer'); $saved.NoAnswer = $true
+    }
+    else {
+        $answer = New-EngineAgentAssistantMessage -Response $Loop.Turn.Response -Text $Loop.Turn.ResponseText
+        if ($answer.PSObject.Properties['NativeBatch']) {
+            $saved.AnswerMessage = @(ConvertTo-EngineMessageRecord @($answer))[0]
+        }
     }
     $json = $saved | ConvertTo-Json -Depth 64 -Compress
     # Oversized turns fall back to the prompt and answer alone.
@@ -512,10 +759,12 @@ function Export-EngineAgentResume {
         return ''
     }
     $exchange = @(ConvertTo-EngineMessageRecord @($resume.Exchange))
+    $evidence = @(Export-EngineAgentEvidence -Store $Store -Session $State)
     [ordered]@{ Version = 1; Prompt = $resume.Prompt; RunId = $resume.RunId; Ids = @($resume.Ids); TaskTime = $resume['TaskTime']; Steps = $resume.Steps; ToolCalls = $resume.ToolCalls
         ChargedTokens = $resume.ChargedTokens; Policy = $resume.Policy; Friction = $resume['Friction']; Exchange = @($exchange)
         BaseMessages = @($resume['BaseMessages'] ? @(ConvertTo-EngineMessageRecord @($resume.BaseMessages)) : @())
         Progress = $resume['Progress']; SingleCalls = $resume['SingleCalls']; LastCalls = $resume['LastCalls']; ToolRepairs = $resume['ToolRepairs']
+        Model = [string]$resume['Model']; Escalated = [bool]$resume['Escalated']; Evidence = $evidence
     } | ConvertTo-Json -Depth 64 -Compress
 }
 function Import-EngineAgentResume {
@@ -527,11 +776,16 @@ function Import-EngineAgentResume {
         throw 'Unsupported agent resume data.'
     }
     $exchange = @(ConvertFrom-EngineMessageRecord @($data.Exchange))
+    $evidence = @($data['Evidence'] | Where-Object { $_ -is [Collections.IDictionary] })
     (Get-EngineAgentState $Store $State).Resume = @{ Prompt = [string]$data.Prompt; BaseMessages = @($data['BaseMessages'] ? @(ConvertFrom-EngineMessageRecord @($data.BaseMessages)) : @()); Exchange = @($exchange); Ids = @($data.Ids); RunId = [string]$data.RunId
         TaskTime = [string]$data['TaskTime']; Steps = [int]$data.Steps; ToolCalls = [int]$data.ToolCalls; ChargedTokens = [long]$data.ChargedTokens
         Policy   = ($data['Policy'] -is [Collections.IDictionary] ? $data['Policy'] : ($data['Reviewed'] ? @{ 'completion-review' = @{ Reviewed = $true } } : @{}))
         Friction = $data['Friction']
         Progress = $data['Progress']; SingleCalls = $data['SingleCalls']; LastCalls = $data['LastCalls']; ToolRepairs = $data['ToolRepairs']
+        Model = [string]$data['Model']; Escalated = [bool]$data['Escalated']; Evidence = $evidence
+    }
+    if ($evidence.Count) {
+        Import-EngineAgentEvidence -Store $Store -Session $State -Items $evidence
     }
     [string]$data.Prompt
 }
@@ -576,7 +830,7 @@ function Complete-EngineAgentRun {
     $holdLease = $false
     $completionFailure = $null
     try {
-        $null = Enter-EngineAgentTiming Loop
+        $null = Enter-EngineAgentTiming -Timing $Loop['Timing'] -Name Loop
         $summary = New-HarnessAgentRunSummary -Id $Loop.Run.Id -StopReason $Reason -Steps $Loop.Steps -ToolCalls $Loop.ToolCalls -Usage $Loop.Turn.Usage
         $elapsed = $null
         if ($Loop.Run.PSObject.Properties['StartedUtc'] -and $Loop.Run.StartedUtc -is [datetime]) {
@@ -610,11 +864,16 @@ function Complete-EngineAgentRun {
                     Add-EngineTranscript -State $state -Role 'agent-not-executed' -Text '' -Metadata @{ RunId = $Loop.Run.Id; Result = (New-HarnessToolResult -CallId $call.Id -Tool $call.Name -Status cancelled -Error @{ code = 'NotExecuted'; message = "Run stopped: $Reason." }) }
                 }
                 $metadata = @{ Summary = $summary; Detail = $Loop.FailureDetail }
-                $replay = $Reason -ceq 'Complete' ? (Get-EngineAgentReplay $Loop) : ''
+                # A user's cancellation keeps the run's completed steps in history, then tells the model it was interrupted.
+                $interrupted = $Reason -ceq 'Cancelled' -and -not $Loop['Delegating']
+                $replay = $Reason -ceq 'Complete' ? (Get-EngineAgentReplay $Loop) : ($interrupted ? (Get-EngineAgentReplay -Loop $Loop -Tail @(Get-EngineAgentInterruptedBatch $Loop) -Interrupted) : '')
                 if ($replay) {
                     $metadata.Replay = $replay
                 }
                 Add-EngineTranscript -State $state -Role ($Reason -ceq 'Complete' ? 'assistant' : 'agent-stop') -Text $result.Text -Metadata $metadata
+                if ($interrupted -and $replay) {
+                    Add-EngineTranscript -State $state -Role 'history-note' -Text 'The user interrupted the previous run.'
+                }
             }
             catch {
                 if (-not $Loop.FailureDetail) {
@@ -627,6 +886,10 @@ function Complete-EngineAgentRun {
         $result | Add-Member NoteProperty Failure ($Loop.ContainsKey('Failure') ? $Loop.Failure : $null)
         $result | Add-Member NoteProperty FailureDetail $Loop.FailureDetail
         $result | Add-Member NoteProperty AgentSummary (New-HarnessFrozen $summary)
+        if ($Loop.Turn.Request -and $Loop.Turn.Request.PSObject.Properties['InputBudget']) {
+            # The last step's budget, so frontends show an agent run's own limit and size, not the chat budget.
+            $result | Add-Member NoteProperty InputBudget $Loop.Turn.Request.InputBudget -Force
+        }
         $holdLease = $Reason -ceq 'AwaitingApproval'
         if (-not $holdLease -and $Loop.Steering.Count) {
             # Notes the model never saw go back to the frontend instead of being lost.
@@ -646,7 +909,11 @@ function Complete-EngineAgentRun {
                 }
                 finally {
                     try {
-                        (Get-EngineAgentState $Store $state).Loop = $null
+                        $agentRecord = Get-EngineAgentState $Store $state
+                        $agentRecord.Loop = $null
+                        if (-not $Loop['Delegating'] -and $state.Persist -and ($Reason -ceq 'Complete' -or ($Reason -cne 'Reload' -and -not $agentRecord.Resume))) {
+                            Remove-EngineSessionCheckpoint -Config $state.Config -SessionId $state.SessionId
+                        }
                     }
                     finally {
                         $Store.Host.AgentControl.EndRun($state, $Loop.Lease)
@@ -677,24 +944,27 @@ function Invoke-EngineAgentContinuation {
     }
     $pollTasks = ${function:Update-EngineAgentTask}
     $enter = ${function:Enter-EngineAgentTiming}
+    if (-not $loop.ContainsKey('Timing')) {
+        $loop.Timing = @{ Ticks = @{}; Current = 'Loop'; Mark = 0L; FrontendInWaits = 0L; Lock = [object]::new() }
+    }
+    $loop.Turn.Timing = $loop.Timing
     $loop.Turn.OnIdle = {
         & $pollTasks $Store $loop
         if ($loop.Idle) {
-            $previous = & $enter Frontend
+            $previous = & $enter $loop.Timing Frontend
             try {
                 $null = & $loop.Idle
             }
             finally {
-                $null = & $enter $previous
+                $null = & $enter $loop.Timing $previous
             }
         }
     }.GetNewClosure()
     $loop.Advancing = $true
-    if (-not $loop.ContainsKey('Timing')) {
-        $loop.Timing = @{ Ticks = @{}; Current = 'Loop'; Mark = 0L; FrontendInWaits = 0L }
-    }
     $loop.Timing.Current = 'Loop'; $loop.Timing.Mark = [Diagnostics.Stopwatch]::GetTimestamp()
-    $script:EngineAgentTiming = $loop.Timing
+    $previousStoreTiming = $Store['ActiveTiming']
+    $Store['ActiveTiming'] = $loop.Timing
+    Set-EngineSessionTiming -State $State -Timing $loop.Timing
     try {
         # Completion evidence is consumed before any check that can stop new work.
         # A quota, cancellation or deadline never makes an executed call unexecuted.
@@ -703,11 +973,20 @@ function Invoke-EngineAgentContinuation {
             if ($loop.Index -ge $loop.Calls.Count -or $ApprovedResult.CallId -cne $loop.Calls[$loop.Index].Id) {
                 throw 'Approval result does not match the pending agent call.'
             }
+            $approvedCall = $loop.Calls[$loop.Index]
+            Add-EngineAgentFriction -Loop $loop -Call $approvedCall -Outcome $ApprovedResult -Seconds 0.0
+            $ApprovedResult = Add-EngineAgentUsage -Loop $loop -Call $approvedCall -Outcome $ApprovedResult
+            Add-EngineAgentProgress -Loop $loop -Outcome $ApprovedResult
+            $null = Invoke-EngineRunPolicy -Store $Store -State $State -Loop $loop -Moment AfterTool -Call $approvedCall -Result $ApprovedResult
+            Add-EngineAgentEvidence -Store $Store -Loop $loop -Result $ApprovedResult
             $loop.Results.Add($ApprovedResult); $loop.Index++
             if ($ApprovedResult.Error -and $ApprovedResult.Error['not_executed']) {
                 Add-EngineTranscript -State $State -Role 'agent-not-executed' -Text '' -Metadata @{ RunId = $loop.Run.Id; Result = $ApprovedResult }
             }
             Publish-EngineEvent -Store $Store -EventName AgentToolCompleted -Payload @{ SessionId = $State.SessionId; RunId = $loop.Run.Id; Result = $ApprovedResult }
+            if ($ApprovedResult.Status -ceq 'cancelled') {
+                return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason Cancelled
+            }
         }
         while ($true) {
             Assert-EngineAgentDispatch $Store $loop
@@ -715,15 +994,21 @@ function Invoke-EngineAgentContinuation {
                 Assert-EngineAgentDispatch $Store $loop
                 $call = $loop.Calls[$loop.Index]
                 $context = [pscustomobject]@{ State = $State; Confirm = $null; Pump = $loop.Turn.OnIdle; CancellationToken = $loop.Turn.Token; AgentLease = $loop.Lease; AgentStep = $loop.Steps }
-                $loop.ToolCalls++
+                [Threading.Monitor]::Enter($loop.BudgetLock)
+                try {
+                    $loop.ToolCalls++
+                }
+                finally {
+                    [Threading.Monitor]::Exit($loop.BudgetLock)
+                }
                 Publish-EngineEvent -Store $Store -EventName AgentToolStarted -Payload @{ SessionId = $State.SessionId; RunId = $loop.Run.Id; Call = $call }
-                $previous = Enter-EngineAgentTiming Tool
+                $previous = Enter-EngineAgentTiming -Timing $loop.Timing -Name Tool
                 $started = $Store.Clock.Now()
                 try {
                     $outcome = $loop.CallErrors.ContainsKey($call.Id) ? $loop.CallErrors[$call.Id] : (Invoke-EngineAgentTool -Store $Store -Loop $loop -Context $context -Call $call)
                 }
                 finally {
-                    $null = Enter-EngineAgentTiming $previous
+                    $null = Enter-EngineAgentTiming -Timing $loop.Timing -Name $previous
                 }
                 if ($outcome.PSObject.Properties['Status'] -and $outcome.Status -ceq 'AwaitingApproval') {
                     return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason AwaitingApproval
@@ -733,14 +1018,21 @@ function Invoke-EngineAgentContinuation {
                 $outcome = Add-EngineAgentUsage -Loop $loop -Call $call -Outcome $outcome
                 Add-EngineAgentProgress -Loop $loop -Outcome $outcome
                 Publish-EngineEvent -Store $Store -EventName AgentToolCompleted -Payload @{ SessionId = $State.SessionId; RunId = $loop.Run.Id; Result = $outcome }
+                $null = Invoke-EngineRunPolicy -Store $Store -State $State -Loop $loop -Moment AfterTool -Call $call -Result $outcome
+                Add-EngineAgentEvidence -Store $Store -Loop $loop -Result $outcome
                 $loop.Results.Add($outcome); $loop.Index++
                 if ($outcome.Status -ceq 'cancelled') {
                     return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason Cancelled
                 }
             }
             if ($loop.Calls.Count) {
+                if ($loop.Progress.StepChanged) {
+                    # Work after a file change (its check, a fix) depends on that change, so the chain of lone calls restarts.
+                    $loop.SingleCalls = 0
+                }
                 Add-EngineAgentProgress -Loop $loop -Step
                 Add-EngineAgentBatch $loop
+                Save-EngineAgentCheckpoint -Store $Store -Loop $loop
             }
             $turn = $loop.Turn
             Update-EngineAgentTask $Store $loop
@@ -755,7 +1047,12 @@ function Invoke-EngineAgentContinuation {
             }
             $loop.TaskNotices.Clear()
             while ($loop.Steering.Count) {
-                $turn.Exchange.Add((New-HarnessMessage user "<USER_STEERING>`n$($loop.Steering.Dequeue())`n</USER_STEERING>"))
+                $note = $loop.Steering.Dequeue()
+                $steeringMessage = New-HarnessMessage -Role user -Content "<USER_STEERING>`n$note`n</USER_STEERING>"
+                $compactNote = ($note -replace '\s+', ' ').Trim()
+                $steeringFinding = 'User steering: ' + ($compactNote.Length -le 580 ? $compactNote : ($compactNote.Substring(0, 577) + '...'))
+                $steeringMessage | Add-Member -MemberType NoteProperty -Name AgentFinding -Value $steeringFinding
+                Add-EngineExchangeMessage -Loop $loop -Message $steeringMessage
             }
             # Run policies steer the next request (progress check-ins, batching); the engine journals what they say.
             $steer = Invoke-EngineRunPolicy -Store $Store -State $State -Loop $loop -Moment BeforeRequest
@@ -766,17 +1063,19 @@ function Invoke-EngineAgentContinuation {
                 $stronger = [string]$turn.Config.'Agent.StallModel'
                 if ($steer.Escalate -and $stronger -and $stronger -cne $turn.Config.Model -and -not $loop['Escalated']) {
                     # Once per run, the configured stronger model serves the rest of it under the same cost, token and time caps.
-                    $loop.Escalated = $true; $turn.Config.Model = $stronger
+                    $loop.Escalated = $true
+                    Set-EngineAgentModel -Store $Store -Loop $loop -Model $stronger
                     Add-EngineTranscript -State $State -Role 'agent-reminder' -Text '' -Metadata @{ RunId = $loop.Run.Id; Step = $loop.Steps; Kind = 'StallModel'; Model = $stronger }
                     Publish-EngineEvent -Store $Store -EventName Notice -Payload @{ SessionId = $State.SessionId; Kind = 'StallModel'; Text = "! The run stalled; it continues on Agent.StallModel $stronger."; Data = $null }
                 }
             }
             $reload = Test-EngineAgentReload $Store $loop
             if ($reload -is [string]) {
-                $turn.Exchange.Add((New-HarnessMessage user $reload))
+                Add-EngineExchangeMessage -Loop $loop -Message (New-HarnessMessage -Role user -Content $reload)
             }
             elseif ($reload) {
                 Save-EngineAgentResume $record $loop
+                Save-EngineAgentCheckpoint -Store $Store -Loop $loop
                 return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason Reload
             }
             # Adaptive (opt-in): low until the run's first change, then the profile's effort. Providers cache prompts per
@@ -784,6 +1083,9 @@ function Invoke-EngineAgentContinuation {
             $mode = $turn.Config.'Agent.StepReasoning'
             $effort = $mode -ceq 'adaptive' ? ($loop.Progress.Changes ? '' : 'low') : ($mode -ceq 'off' ? '' : $mode)
             Send-EngineAgentRequest -Store $Store -Loop $loop -ReasoningEffort $effort -AgentTools (@($Store.AgentTools.Schemas) + @($loop.Tools.Values | Where-Object { -not $_.Runtime } | Sort-Object Name | ForEach-Object { $_.Schema }))
+            if (Test-EngineAgentCostExceeded -Loop $loop) {
+                return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason CostLimit
+            }
             if ($loop.ChargedTokens -gt $loop.Settings.'Agent.MaxTotalTokens') {
                 return Complete-EngineAgentRun -Store $Store -Loop $loop -Reason TokenLimit
             }
@@ -804,8 +1106,8 @@ function Invoke-EngineAgentContinuation {
                 if ($decision.Kind -ceq 'Complete') {
                     throw 'Incomplete response exhausted the continuation bound.'
                 }
-                $turn.Exchange.Add((New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText))
-                $turn.Exchange.Add((New-HarnessMessage user $decision.Message))
+                Add-EngineExchangeMessage -Loop $loop -Message (New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText)
+                Add-EngineExchangeMessage -Loop $loop -Message (New-HarnessMessage -Role user -Content $decision.Message)
                 $turn.Continuations++; $turn.RequestKind = 'Continue'
                 continue
             }
@@ -814,8 +1116,8 @@ function Invoke-EngineAgentContinuation {
                 $turn.Result = $parsed
                 $decision = Get-EngineRepairDecision $turn
                 if ($decision.Kind -ceq 'Repair') {
-                    $turn.Exchange.Add((New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText))
-                    $turn.Exchange.Add((New-HarnessMessage user $decision.Message))
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText)
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-HarnessMessage -Role user -Content $decision.Message)
                     $turn.Repairs++; $turn.RequestKind = 'Repair'
                     Set-EngineRepairMessage $turn $decision.Message
                     Publish-EngineEvent -Store $Store -EventName RepairRequested -Payload @{ Message = $decision.Message; Attempt = $turn.Repairs }
@@ -828,7 +1130,7 @@ function Invoke-EngineAgentContinuation {
                 Update-EngineAgentTask -Store $Store -Loop $loop -Mode Wait
                 # A pending steering note keeps the run going so the model sees it before finishing.
                 if ($loop.TaskNotices.Count -or $loop.Steering.Count) {
-                    $turn.Exchange.Add((New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText))
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText)
                     Publish-EngineEvent -Store $Store -EventName AgentStepContinued -Payload @{ SessionId = $State.SessionId; RunId = $loop.Run.Id; Step = $loop.Steps }
                     $turn.RequestKind = 'Agent'
                     continue
@@ -837,7 +1139,7 @@ function Invoke-EngineAgentContinuation {
                 # their own limits; they see the steps and seconds that remain, so a review never turns Complete into a limit stop.
                 $verdict = Invoke-EngineRunPolicy -Store $Store -State $State -Loop $loop -Moment Completing -Answer ([string]$turn.Response.Text)
                 if ($verdict -and $verdict.Continue) {
-                    $turn.Exchange.Add((New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText))
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText)
                     foreach ($message in $verdict.Messages) {
                         Add-EngineRunPolicyMessage -Store $Store -State $State -Loop $loop -Message $message -Answer $verdict.Answer
                     }
@@ -884,13 +1186,15 @@ function Invoke-EngineAgentContinuation {
         $record.Resume = $null
         if ($resumable) {
             Save-EngineAgentResume $record $loop -Failed
+            Save-EngineAgentCheckpoint -Store $Store -Loop $loop -Failed
         }
         $loop.Failure = @{ Message = ($cause.Data['UserMessage'] ? $State.Status : $null); RetryInput = (-not $cause.Data.Contains('RetryInput') -or [bool]$cause.Data['RetryInput']); Resumable = $resumable }
         Complete-EngineAgentRun -Store $Store -Loop $loop -Reason $reason
     }
     finally {
-        $null = Enter-EngineAgentTiming Loop
-        $script:EngineAgentTiming = $null
+        $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name Loop
+        $Store['ActiveTiming'] = $previousStoreTiming
+        Set-EngineSessionTiming -State $State -Timing $null
         $loop.Advancing = $false
     }
 }
@@ -900,14 +1204,14 @@ function Send-EngineAgentRequest {
     param($Store, $Loop, [object[]]$AgentTools, [switch]$NoCalls, [string]$ReasoningEffort = '')
     $loop = $Loop; $turn = $Loop.Turn
     $activity = $loop['Delegating'] ? 'Delegate' : ''
-    $previous = Enter-EngineAgentTiming "${activity}Context"
+    $previous = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name "${activity}Context"
     try {
         Build-EngineRequestStage $turn
         $turn.Request | Add-Member NoteProperty AgentTools @($AgentTools)
         Invoke-EngineMiddlewareStage $turn
     }
     finally {
-        $null = Enter-EngineAgentTiming $previous
+        $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name $previous
     }
     if ($ReasoningEffort) {
         # Replaces the profile's effort for this request only; providers apply it only to models whose profile has one.
@@ -923,8 +1227,8 @@ function Send-EngineAgentRequest {
     }
     $turn.Request | Add-Member NoteProperty AgentRetryManaged $true
     $turn.Request | Add-Member NoteProperty AgentRetryAttempt 0
-    $estimate = ${function:Get-EngineTokenEstimate}
-    $turn.Request | Add-Member NoteProperty EstimateWireTokens { param([string]$Text) & $estimate $Store $Text $turn.Config -Uncalibrated }.GetNewClosure()
+    $estimate = ${function:Get-EngineWireTokenEstimate}
+    $turn.Request | Add-Member NoteProperty EstimateWireTokens { param([string]$Text) & $estimate $Store $turn.Request $Text -Uncalibrated }.GetNewClosure()
     $reserve = ${function:Add-EngineAgentRequestReservation}
     $assert = ${function:Assert-EngineAgentDispatch}
     $loop.FirstAttempt = $true
@@ -954,12 +1258,12 @@ function Send-EngineAgentRequest {
         $retry = $false
         $turn.Request.AgentRetryAttempt = $loop.StreamRetries
         try {
-            $previous = Enter-EngineAgentTiming "${activity}Request"
+            $previous = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name "${activity}Request"
             try {
                 Send-EngineRequestStage $turn -DeferProviderFault
             }
             finally {
-                $null = Enter-EngineAgentTiming $previous
+                $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name $previous
             }
         }
         catch {
@@ -990,14 +1294,15 @@ function Send-EngineAgentRequest {
             }
             if (-not $retry) {
                 if ($transient) {
-                    $cause.Data['UserMessage'] = "$(($cause.Message -split "`r?`n")[0]) Retries are exhausted; press Enter to resume the run from its last completed step."
+                    $first = ($cause.Message -split "`r?`n")[0].TrimEnd()
+                    $cause.Data['UserMessage'] = "$first$($first -match '[.!?:]$' ? '' : '.') Retries are exhausted; the run can resume from its last completed step."
                 }
                 throw
             }
             Add-EngineAgentFailureUsage $loop $cause
             if ($switchModel) {
                 # The fallback serves the rest of the run; its retries start fresh.
-                $turn.Config.Model = $fallback; $turn.Request.Model = $fallback; $turn.Request.Config.Model = $fallback
+                Set-EngineAgentModel -Store $Store -Loop $loop -Model $fallback -UpdateRequest
                 $loop.StreamRetries = 0; $repeated = $false
                 Publish-EngineEvent -Store $Store -EventName Notice -Payload @{ SessionId = $turn.Session.SessionId; Kind = 'ProviderFallback'; Text = "! Provider failed repeatedly; this run continues on Agent.FallbackModel $fallback."; Data = $null }
             }
@@ -1023,12 +1328,12 @@ function Send-EngineAgentRequest {
             }
             $seconds = [Math]::Max([Math]::Max(0.0, $seconds), $rateSeconds)
             Publish-EngineEvent -Store $Store -EventName AgentRequestRetryScheduled -Payload @{ SessionId = $turn.Session.SessionId; RunId = $loop.Run.Id; Step = $loop.Steps; Reason = ($cause.Data['AgentStopReason'] ? [string]$cause.Data['AgentStopReason'] : "ProviderStatus$($cause.Data['ProviderStatusCode'])"); Attempt = $loop.StreamRetries; DelaySeconds = [double]$seconds }
-            $previous = Enter-EngineAgentTiming RetryWait
+            $previous = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name RetryWait
             try {
                 Wait-EngineRequestDelay -Turn $turn -Seconds $seconds -Status ($rateSeconds -gt 0 ? 'rate limit' : "retry $($loop.StreamRetries)/$retryLimit ($($turn.Config.Model))")
             }
             finally {
-                $null = Enter-EngineAgentTiming $previous
+                $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name $previous
             }
         }
     }
@@ -1040,8 +1345,29 @@ function Send-EngineAgentRequest {
     }
     $metadata = $turn.Response.PSObject.Properties['Metadata'] ? $turn.Response.Metadata : $null
     $attempts = ($metadata -and $metadata.PSObject.Properties['ProviderAttempts']) ? $metadata.ProviderAttempts : @()
-    $loop.ChargedTokens += Get-EngineAgentUsageAdjustment -Usage $turn.Response.Usage -Attempts $attempts -Reservation $loop.Reservation
-    Add-EngineUsage $turn.Session.Usage $turn.Response.Usage
+    $adjustment = Get-EngineAgentUsageAdjustment -Usage $turn.Response.Usage -Attempts $attempts -Reservation $loop.Reservation
+    $target = $loop['Parent'] ? $loop.Parent : $loop
+    $lock = $loop['BudgetLock']
+    if ($null -ne $lock) {
+        [Threading.Monitor]::Enter($lock)
+        try {
+            $target.ChargedTokens += $adjustment
+            $loop.ChargedTokens = $target.ChargedTokens
+            Add-EngineUsage $turn.Session.Usage $turn.Response.Usage
+            if ($loop['Parent'] -and $null -ne $turn.Response.Usage -and $null -ne $turn.Response.Usage.Cost) {
+                $deltaCost = ConvertTo-HarnessDecimal $turn.Response.Usage.Cost
+                $target.DelegateCost += $deltaCost
+                $loop.TrackedDelegateCost += $deltaCost
+            }
+        }
+        finally {
+            [Threading.Monitor]::Exit($lock)
+        }
+    }
+    else {
+        $loop.ChargedTokens += $adjustment
+        Add-EngineUsage $turn.Session.Usage $turn.Response.Usage
+    }
     # Per-request usage shows which step missed the provider's prompt cache (F12 / session log).
     $usage = $turn.Response.Usage
     $counts = @{}
@@ -1061,13 +1387,11 @@ function Send-EngineAgentRequest {
 function Invoke-EngineAgentDelegate {
     # A read-only sub-agent for one tool call of the active run: a fresh exchange with a subset of the run's read-only
     # tools. Its requests, tool calls and tokens count against the run's limits; only its final text returns.
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'fragment', Justification = 'Callback scriptblock signature fixed by its invoker.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'session', Justification = 'Callback scriptblock signature fixed by its invoker.')]
     [CmdletBinding()]
-    param($Store, $Context, [string]$Task, [string]$Instructions, [string[]]$ToolNames, [int]$MaxSteps)
+    param($Store, $Context, [string]$Task, [string]$Instructions, [string[]]$ToolNames, [int]$MaxSteps, [string[]]$Evidence = @())
     $null = $Store.Host.AgentControl.AssertRun($Context.State, $Context.AgentLease)
     $parent = (Get-EngineAgentState $Store $Context.State).Loop
-    if (-not $parent -or -not [object]::ReferenceEquals($parent.Lease, $Context.AgentLease) -or $parent['Delegating'] -or -not $parent.Schemas) {
+    if (-not $parent -or -not [object]::ReferenceEquals($parent.Lease, $Context.AgentLease) -or ($Context.PSObject.Properties['Delegated'] -and $Context.Delegated) -or $parent['Delegating'] -or -not $parent.Schemas) {
         throw 'A sub-agent starts only from a native tool call of the active run, never from another sub-agent.'
     }
     if ([string]::IsNullOrWhiteSpace($Task) -or $Task.Length -gt 8192 -or $MaxSteps -lt 1) {
@@ -1076,7 +1400,8 @@ function Invoke-EngineAgentDelegate {
     $schemas = New-HarnessFrozen @($parent.Schemas | Where-Object { $_.Name -cin $ToolNames -and $parent.Tools[$_.Name].Policy -ceq 'ReadOnly' })
     $turn = New-EngineTurn -Store $Store -Prompt $Task -State $Context.State -OnToken $null -CancellationToken $parent.Turn.Token -OnIdle $parent.Turn.OnIdle
     # Sub-agent text is evidence for the parent model, not output for the user.
-    $turn.Callback = { param($fragment, $session) }
+    $turn.Callback = { }
+    $turn.Timing = $parent['Timing']
     $turn.Config = Copy-EngineSessionConfig -Store $Store -Config $parent.Turn.Config
     $turn.Config.SystemPrompt = $Instructions
     if ($turn.Config.'Agent.ExploreModel') {
@@ -1086,25 +1411,43 @@ function Invoke-EngineAgentDelegate {
     $turn.RulesText = $parent.Turn.RulesText
     $turn | Add-Member NoteProperty ProviderCacheKey ([object]::new())
     $turn.BaseMessages = @((New-HarnessMessage -Role (Get-EngineInstructionRole $turn.Config) -Content $Instructions), (New-HarnessMessage user "<USER_REQUEST>`n$($Store.Host.OperationControl.ProtectText($Context.State, $Task))`n</USER_REQUEST>"))
+    if (@($Evidence).Count) {
+        # The host attaches the cited results itself, so the brief hands over evidence instead of the parent's paraphrase.
+        $brief = New-HarnessMessage user ($Store.Host.OperationControl.ProtectText($Context.State, (Get-EngineAgentEvidenceBrief -Store $Store -Session $Context.State -CallIds $Evidence)))
+        $brief | Add-Member NoteProperty BudgetGroup 'context'
+        $turn.BaseMessages += $brief
+    }
     $turn | Add-Member NoteProperty FinalizeRequest { param($request) $request.AgentTools = $schemas }.GetNewClosure()
     $loop = @{} + $parent
+    $loop.Parent = $parent
+    $loop.BudgetLock = $parent.BudgetLock
+    $loop.TrackedDelegateCost = 0d
     $loop.Turn = $turn; $loop.Schemas = $schemas; $loop.Calls = @(); $loop.Index = 0; $loop.Results = [Collections.Generic.List[object]]::new()
     $loop.CallErrors = @{}; $loop.StopReason = ''; $loop.ToolRepairs = 0; $loop.StreamRetries = 0; $loop.Delegating = $true
-    $parent.Delegating = $true
+    [Threading.Monitor]::Enter($parent.BudgetLock)
+    try {
+        $parent.ActiveDelegates = [int]$parent['ActiveDelegates'] + 1
+    }
+    finally {
+        [Threading.Monitor]::Exit($parent.BudgetLock)
+    }
     $stop = ''
-    $previous = Enter-EngineAgentTiming Delegate
+    $previous = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name Delegate
     try {
         for ($step = 0; -not $stop; $step++) {
             if ($step -ge $MaxSteps) {
                 $stop = 'DelegateStepLimit'; break
             }
             $last = $step -eq $MaxSteps - 1
-            if ($last -and $step) {
+            if ($last -and $step -and $turn.RequestKind -cne 'Continue') {
                 # A sub-agent stopped mid-search returns nothing; its last step reports what it has, with calls refused.
-                $turn.Exchange.Add((New-HarnessMessage user "<EPHEMERAL_MESSAGE>`nThis is your last step: make no tool calls. Report your findings now with file:line evidence, and name what you could not check.`n</EPHEMERAL_MESSAGE>"))
+                Add-EngineExchangeMessage -Loop $loop -Message (New-HarnessMessage -Role user -Content "<EPHEMERAL_MESSAGE>`nThis is your last step: make no tool calls. Report your findings now with file:line evidence, and name what you could not check.`n</EPHEMERAL_MESSAGE>")
             }
             Send-EngineAgentRequest -Store $Store -Loop $loop -AgentTools @($schemas) -NoCalls:($last -and $step)
-            if ($loop.ChargedTokens -gt $loop.Settings.'Agent.MaxTotalTokens') {
+            if (Test-EngineAgentCostExceeded -Loop $loop) {
+                $stop = 'CostLimit'; break
+            }
+            if ($parent.ChargedTokens -gt $loop.Settings.'Agent.MaxTotalTokens') {
                 $stop = 'TokenLimit'; break
             }
             $metadata = $turn.Response.PSObject.Properties['Metadata'] ? $turn.Response.Metadata : $null
@@ -1112,6 +1455,16 @@ function Invoke-EngineAgentDelegate {
             $repair = ($metadata -and $metadata.PSObject.Properties['ToolCallRepair']) ? [string]$metadata.ToolCallRepair : ''
             $repairKind = $metadata -and $metadata.PSObject.Properties['ToolCallRepairKind'] -and $metadata.ToolCallRepairKind -is [string] ? $metadata.ToolCallRepairKind : 'InvalidNativeBatch'
             if (-not $repair -and -not $calls.Count) {
+                if ($turn.Response.FinishReason -ceq 'length') {
+                    $decision = Get-EngineContinueDecision $turn
+                    if ($decision.Kind -ceq 'Complete') {
+                        $stop = 'LengthLimit'; break
+                    }
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-EngineAgentAssistantMessage -Response $turn.Response -Text $turn.ResponseText)
+                    Add-EngineExchangeMessage -Loop $loop -Message (New-HarnessMessage -Role user -Content $decision.Message)
+                    $turn.Continuations++; $turn.RequestKind = 'Continue'
+                    continue
+                }
                 break
             }
             if ($last) {
@@ -1124,7 +1477,17 @@ function Invoke-EngineAgentDelegate {
                 }
                 continue
             }
-            if ($loop.ToolCalls + $validated.Count -gt $loop.Settings.'Agent.MaxToolCalls') {
+            $toolLimitHit = $false
+            [Threading.Monitor]::Enter($parent.BudgetLock)
+            try {
+                if ($parent.ToolCalls + $validated.Count -gt $loop.Settings.'Agent.MaxToolCalls') {
+                    $toolLimitHit = $true
+                }
+            }
+            finally {
+                [Threading.Monitor]::Exit($parent.BudgetLock)
+            }
+            if ($toolLimitHit) {
                 $stop = 'ToolLimit'; break
             }
             $loop.ToolRepairs = 0
@@ -1137,24 +1500,57 @@ function Invoke-EngineAgentDelegate {
             foreach ($call in $validated) {
                 Assert-EngineAgentDispatch $Store $loop
                 $callContext = [pscustomobject]@{ State = $Context.State; Confirm = $null; Pump = $turn.OnIdle; CancellationToken = $turn.Token; AgentLease = $loop.Lease; AgentStep = $loop.Steps; Delegated = $true }
-                $loop.ToolCalls++
-                $tool = Enter-EngineAgentTiming DelegateTool
+                $toolLimitHit = $false
+                [Threading.Monitor]::Enter($parent.BudgetLock)
+                try {
+                    if ($parent.ToolCalls -ge $loop.Settings.'Agent.MaxToolCalls') {
+                        $toolLimitHit = $true
+                    }
+                    else {
+                        $parent.ToolCalls++
+                        $loop.ToolCalls = $parent.ToolCalls
+                    }
+                }
+                finally {
+                    [Threading.Monitor]::Exit($parent.BudgetLock)
+                }
+                if ($toolLimitHit) {
+                    $stop = 'ToolLimit'; break
+                }
+                Publish-EngineEvent -Store $Store -EventName AgentToolStarted -Payload @{ SessionId = $Context.State.SessionId; RunId = $loop.Run.Id; Call = $call; Delegated = $true }
+                $tool = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name DelegateTool
                 try {
                     $outcome = $loop.CallErrors.ContainsKey($call.Id) ? $loop.CallErrors[$call.Id] : (Invoke-EngineAgentTool -Store $Store -Loop $loop -Context $callContext -Call $call)
                 }
                 finally {
-                    $null = Enter-EngineAgentTiming $tool
+                    $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name $tool
                 }
                 Assert-HarnessToolResult $outcome
+                Publish-EngineEvent -Store $Store -EventName AgentToolCompleted -Payload @{ SessionId = $Context.State.SessionId; RunId = $loop.Run.Id; Result = $outcome; Delegated = $true }
                 $turn.Token.ThrowIfCancellationRequested()
                 $loop.Results.Add($outcome); $loop.Index++
+                if ($outcome.Status -ceq 'cancelled') {
+                    $stop = 'Cancelled'; break
+                }
+            }
+            if ($stop) {
+                break
             }
             Add-EngineAgentBatch $loop
         }
     }
     catch {
+        $cause = $_.Exception.GetBaseException()
         # A terminal provider failure becomes the tool call's error, so its reported usage is charged here.
-        Add-EngineAgentFailureUsage $loop $_.Exception.GetBaseException()
+        Add-EngineAgentFailureUsage $loop $cause
+        if (Test-EngineAgentTransientFailure $cause) {
+            $statusReason = $cause.Data['AgentStopReason'] ? [string]$cause.Data['AgentStopReason'] : "ProviderStatus$($cause.Data['ProviderStatusCode'])"
+            if (-not $cause.Data.Contains('Refusal')) {
+                $cause.Data['Refusal'] = $statusReason
+            }
+            $Context.State.Status = $Store.Host.OperationControl.ProtectText($Context.State, ($cause.Data['UserMessage'] ? [string]$cause.Data['UserMessage'] : $cause.Message), $false, $false)
+            Publish-EngineEvent -Store $Store -EventName Notice -Payload @{ SessionId = $Context.State.SessionId; Kind = 'DelegateProviderFailure'; Text = "! Sub-agent provider failure ($statusReason): $($Context.State.Status)"; Data = $null }
+        }
         # Run limits end the sub-agent with what it found; the parent's next request meets the same limit.
         if (-not $loop.StopReason -or $turn.Token.IsCancellationRequested) {
             throw
@@ -1162,12 +1558,19 @@ function Invoke-EngineAgentDelegate {
         $stop = $loop.StopReason
     }
     finally {
-        $null = Enter-EngineAgentTiming $previous
-        $parent.Steps = $loop.Steps; $parent.ToolCalls = $loop.ToolCalls; $parent.ChargedTokens = $loop.ChargedTokens; $parent.Delegating = $false
-        Add-EngineUsage $parent.Turn.Usage $turn.Usage
-        foreach ($request in $turn.Requests) {
-            $request.Index = $parent.Turn.Requests.Count + 1
-            $parent.Turn.Requests.Add($request)
+        $null = Enter-EngineAgentTiming -Timing $loop['Timing'] -Name $previous
+        [Threading.Monitor]::Enter($parent.BudgetLock)
+        try {
+            $parent.ActiveDelegates = [Math]::Max(0, [int]$parent['ActiveDelegates'] - 1)
+            $parent.DelegateCost = [Math]::Max(0d, [decimal]$parent.DelegateCost - [decimal]$loop.TrackedDelegateCost)
+            Add-EngineUsage $parent.Turn.Usage $turn.Usage
+            foreach ($request in $turn.Requests) {
+                $request.Index = $parent.Turn.Requests.Count + 1
+                $parent.Turn.Requests.Add($request)
+            }
+        }
+        finally {
+            [Threading.Monitor]::Exit($parent.BudgetLock)
         }
     }
     $text = $turn.Response ? [string]$turn.Response.Text : ''
@@ -1201,6 +1604,13 @@ function Send-EngineAgent {
     Assert-EngineSessionOwner $Store $State
     $record = Get-EngineAgentState $Store $State
     $resumed = $Resume ? $record.Resume : $null
+    if ($Resume -and -not $resumed -and $State.Persist) {
+        $checkpointJson = Get-EngineSessionCheckpoint -Store $Store -SessionId $State.SessionId -Config $State.Config -RawJson
+        if ($checkpointJson) {
+            $null = Import-EngineAgentResume -Store $Store -State $State -Json $checkpointJson
+            $resumed = $record.Resume
+        }
+    }
     if ($Resume -and -not $resumed) {
         throw 'There is no stopped run to resume.'
     }
@@ -1217,7 +1627,7 @@ function Send-EngineAgent {
     try {
         $turn = New-EngineTurn -Store $Store -Prompt $Prompt -State $State -OnToken $OnToken -CancellationToken $State.Cancellation.Token -OnIdle $OnIdle
         $turn.Config = Copy-EngineSessionConfig -Store $Store -Config $State.Config
-        $turn.Config.InputTokenBudget = $turn.Config.'Agent.InputTokenBudget'
+        $turn.Config.InputTokenBudget = Get-EngineAgentInputBudget -Config $turn.Config -ModelProfile (Get-EngineProfile $Store $turn.Config)
         $turn.Config.IncludeProfileAddendum = $false
         $instructions = $Store.AgentTools.Instructions
         if ($turn.Config.SystemPrompt -cne $Store.Points.Settings.SystemPrompt.Default) {
@@ -1228,9 +1638,10 @@ function Send-EngineAgent {
         # the request's prefix and miss the provider's prompt cache for the whole history after it.
         $turn | Add-Member NoteProperty RunNotice "Effective run mode: $($ticket.Run.Mode). Limits: $($State.Config.'Agent.MaxSteps') model steps, $($State.Config.'Agent.MaxToolCalls') tool calls, $($State.Config.'Agent.MaxRunSeconds') seconds."
         $loop = @{
-            Tools = (Get-EngineAgentToolSnapshot $Store); Schemas = $null; Clock = $Store.Clock
+            Tools = (Get-EngineAgentToolSnapshot -Store $Store -State $State -Mode $ticket.Run.Mode); Schemas = $null; Clock = $Store.Clock
             Lease = $ticket.Lease; Run = $ticket.Run; Turn = $turn; Settings = $record.Lease.Settings
-            Config = ($State.Config | ConvertTo-Json -Depth 30 -Compress); Steps = 0; ToolCalls = 0; SingleCalls = 0; LastCalls = [string[]]@(); Policies = (Get-EngineRunPolicySnapshot $Store); PolicyState = @{}
+            ConfigSnapshot = (New-EngineConfigSnapshot -Config $State.Config); Steps = 0; ToolCalls = 0; SingleCalls = 0; LastCalls = [string[]]@(); Policies = (Get-EngineRunPolicySnapshot $Store); PolicyState = @{}
+            ActiveDelegates = 0; BudgetLock = [object]::new(); DelegateCost = 0d; TrackedDelegateCost = 0d
             ChargedTokens = 0L; Reservation = 0L; StopReason = ''; Calls = @(); Index = 0; Advancing = $true
             FailureDetail = ''; StreamRetries = 0; ToolRepairs = 0; CallErrors = @{}; Friction = (New-EngineAgentFriction)
             Progress = @{ Evidence = 0; Changes = 0; Passed = 0; StallSteps = 0; LastChanged = $false; LastStep = ''; StepEvidence = $false; StepChanged = $false; StepFailed = $false; Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
@@ -1294,7 +1705,14 @@ function Send-EngineAgent {
             }
             $loop.SingleCalls = [Math]::Max(0, [int]$resumed['SingleCalls']); $loop.LastCalls = [string[]]@($resumed['LastCalls'])
             $loop.ToolRepairs = [Math]::Clamp([int]$resumed['ToolRepairs'], 0, 2)
+            $loop.Escalated = [bool]$resumed['Escalated']
+            if ($resumed['Model'] -and [string]$resumed['Model'] -cne $turn.Config.Model) {
+                Set-EngineAgentModel -Store $Store -Loop $loop -Model ([string]$resumed['Model'])
+            }
             Add-EngineTranscript -State $State -Role 'notice' -Text "Resuming run $($resumed.RunId) after $($resumed.Exchange.Count) completed exchange messages." -Metadata $null
+            if ($resumed['Evidence'] -and @($resumed['Evidence']).Count) {
+                Import-EngineAgentEvidence -Store $Store -Session $State -Items @($resumed['Evidence'])
+            }
             if ($resumed.Exchange.Count) {
                 $turn.RequestKind = 'Agent'
             }

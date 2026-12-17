@@ -38,6 +38,16 @@ foreach ($block in Get-HarnessScriptBlock -Path $files.ForEach({ Join-Path $PSSc
     foreach ($name in $services.Keys) {
         $script:Harness.Services.Add($name, $services[$name])
     }
+    if ($Harness.PSObject.Properties['CodeIntelligence'] -and $Harness.CodeIntelligence) {
+        $Harness.CodeIntelligence.Add('powershell', @('.ps1', '.psm1', '.psd1', 'powershell'), @{
+                Outline     = ${function:Get-PowerShellSourceOutline}
+                Symbols     = ${function:Get-PowerShellSourceSymbol}
+                Rename      = ${function:Get-PowerShellSourceRename}
+                Review      = ${function:Get-PowerShellSourceReview}
+                Format      = ${function:Format-PowerShellToolSource}
+                Diagnostics = ${function:Add-PowerShellToolDiagnostic}
+            }, 100)
+    }
     # Child-process task lifecycle for the agent pack and self-extend: the task is mutated in place and results return as values.
     $processServices = @{
         'process.update'         = { param($Task) Update-PowerShellRunTask $Task }
@@ -172,9 +182,31 @@ foreach ($block in Get-HarnessScriptBlock -Path $files.ForEach({ Join-Path $PSSc
     $Harness.Actions.Add('run', { param($c) Invoke-PowerShellRun $c.State -Confirm $c.Confirm -CodeBlock $c.Block -Pump $c.Pump -CancellationToken $c.CancellationToken -ScriptPath $c.Arguments -ReviewedSettings $c.ReviewData }, $true, '', '', ${function:Get-PowerShellRunReview})
     $Harness.Actions.Add('whatif', { param($c) Invoke-PowerShellRun $c.State -WhatIf -Confirm $c.Confirm -CodeBlock $c.Block -Pump $c.Pump -CancellationToken $c.CancellationToken -ReviewedSettings $c.ReviewData }, $true, '', '', { param($c) Get-PowerShellRunReview $c -WhatIf })
     $Harness.Settings.Declare('CommandCatalogPath', [string], '')
+    $Harness.Settings.Declare('TargetProfile', [string], 'Windows', { param($v) $v -cin @('Windows', 'Linux', 'macOS') })
     $catalogConfig = $Harness.ConfigService.Resolve()
     $catalogPath = $catalogConfig.CommandCatalogPath ? $catalogConfig.CommandCatalogPath : (Join-Path $PSScriptRoot 'windows-7.6.json')
     $catalog = New-PowerShellComposedCatalog $catalogPath $catalogConfig.DataDirectory -Live:$IsWindows -Deferred
+    $linuxCatalog = New-PowerShellHostCatalog -DataDirectory $catalogConfig.DataDirectory -Live:$IsLinux -Deferred
+    $macosCatalog = New-PowerShellHostCatalog -DataDirectory $catalogConfig.DataDirectory -Live:$IsMacOS -Deferred
     $Harness.TargetProfiles.Add('Windows', (New-PowerShellTargetProfile -OS Windows -EOL CRLF -CommandCatalog $catalog))
-    $Harness.TargetProfiles.Select('Windows')
+    $Harness.TargetProfiles.Add('Linux', (New-PowerShellTargetProfile -OS Linux -EOL LF -CommandCatalog $linuxCatalog))
+    $Harness.TargetProfiles.Add('macOS', (New-PowerShellTargetProfile -OS macOS -EOL LF -CommandCatalog $macosCatalog))
+    $Harness.TargetProfiles.Select($catalogConfig.TargetProfile)
+    $Harness.Commands.Add('target', {
+            param($context)
+            $choice = [string]$context.Arguments
+            $choice = $choice.Trim()
+            if (-not $choice) {
+                $current = $script:Harness.TargetProfiles.Get()
+                return "TargetProfile: $($current.OS) ($($current.EOL)); available: Windows, Linux, macOS."
+            }
+            $canonical = @('Windows', 'Linux', 'macOS') | Where-Object { $_ -ieq $choice } | Select-Object -First 1
+            if (-not $canonical) {
+                throw "Unknown target profile '$choice'. Use /target Windows|Linux|macOS."
+            }
+            $script:Harness.TargetProfiles.Select($canonical)
+            $context.State.Config.TargetProfile = $canonical
+            $selected = $script:Harness.TargetProfiles.Get()
+            "TargetProfile set to $($selected.OS) ($($selected.EOL))."
+        }, 'Show or select the PowerShell target profile: /target [Windows|Linux|macOS].', '/target [Windows|Linux|macOS]')
 }

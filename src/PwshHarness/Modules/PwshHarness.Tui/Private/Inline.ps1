@@ -11,7 +11,13 @@ function Test-TuiInlineRow {
         return $false
     }
     for ($i = 0; $i -lt $before.Count; $i++) {
-        if (-not [string]::Equals($before[$i].Text, $after[$i].Text, [StringComparison]::Ordinal) -or $before[$i].Color -cne $after[$i].Color) {
+        $beforeStyle = $before[$i].PSObject.Properties['Style'] ? [string]$before[$i].Style : ''
+        $afterStyle = $after[$i].PSObject.Properties['Style'] ? [string]$after[$i].Style : ''
+        $beforeBg = $before[$i].PSObject.Properties['Background'] ? [string]$before[$i].Background : ''
+        $afterBg = $after[$i].PSObject.Properties['Background'] ? [string]$after[$i].Background : ''
+        $beforeUrl = $before[$i].PSObject.Properties['Url'] ? [string]$before[$i].Url : ''
+        $afterUrl = $after[$i].PSObject.Properties['Url'] ? [string]$after[$i].Url : ''
+        if (-not [string]::Equals($before[$i].Text, $after[$i].Text, [StringComparison]::Ordinal) -or $before[$i].Color -cne $after[$i].Color -or $beforeStyle -cne $afterStyle -or $beforeBg -cne $afterBg -or -not [string]::Equals($beforeUrl, $afterUrl, [StringComparison]::Ordinal)) {
             return $false
         }
     }
@@ -21,7 +27,7 @@ function Get-TuiInlineDraw {
     # -Continue: the earlier transcript is already in the terminal's scrollback (a development reload), so the
     # first draw shows only the viewport instead of printing the conversation again.
     [CmdletBinding()]
-    param($Previous, $Frame, [scriptblock]$Checkpoint, [switch]$Continue)
+    param($Previous, $Frame, [scriptblock]$Checkpoint, [switch]$Continue, [bool]$Windows = $IsWindows, [bool]$NoColor = (-not [string]::IsNullOrEmpty($env:NO_COLOR) -or [string]$PSStyle.OutputRendering -ceq 'PlainText'), [switch]$SyncOutput)
     $all = @()
     if ($Frame.PSObject.Properties['AllTranscript']) {
         $all = $Frame.AllTranscript
@@ -64,7 +70,13 @@ function Get-TuiInlineDraw {
                 $after = @($right.Segments)
                 $same = $before.Count -eq $after.Count
                 for ($segment = 0; $same -and $segment -lt $before.Count; $segment++) {
-                    $same = [string]::Equals($before[$segment].Text, $after[$segment].Text, [StringComparison]::Ordinal) -and $before[$segment].Color -ceq $after[$segment].Color
+                    $beforeStyle = $before[$segment].PSObject.Properties['Style'] ? [string]$before[$segment].Style : ''
+                    $afterStyle = $after[$segment].PSObject.Properties['Style'] ? [string]$after[$segment].Style : ''
+                    $beforeBg = $before[$segment].PSObject.Properties['Background'] ? [string]$before[$segment].Background : ''
+                    $afterBg = $after[$segment].PSObject.Properties['Background'] ? [string]$after[$segment].Background : ''
+                    $beforeUrl = $before[$segment].PSObject.Properties['Url'] ? [string]$before[$segment].Url : ''
+                    $afterUrl = $after[$segment].PSObject.Properties['Url'] ? [string]$after[$segment].Url : ''
+                    $same = [string]::Equals($before[$segment].Text, $after[$segment].Text, [StringComparison]::Ordinal) -and $before[$segment].Color -ceq $after[$segment].Color -and $beforeStyle -ceq $afterStyle -and $beforeBg -ceq $afterBg -and [string]::Equals($beforeUrl, $afterUrl, [StringComparison]::Ordinal)
                 }
                 if (-not $same) {
                     $restart = $true; break
@@ -153,22 +165,63 @@ function Get-TuiInlineDraw {
             }
             $null = $builder.Append("`r`e[2K")
             if ($i -lt $drawRows.Count) {
+                $hadStyle = $false
                 foreach ($segment in $drawRows[$i].Segments) {
+                    if ($NoColor) {
+                        $null = $builder.Append((ConvertTo-HarnessSafeText $segment.Text))
+                        continue
+                    }
+                    $segStyle = $segment.PSObject.Properties['Style'] ? [string]$segment.Style : ''
+                    $segBg = $segment.PSObject.Properties['Background'] ? [string]$segment.Background : ''
+                    $segUrl = $segment.PSObject.Properties['Url'] ? [string]$segment.Url : ''
+                    $sgr = switch ($segStyle) {
+                        'Bold' {
+                            "`e[1m"
+                        }
+                        'Dim' {
+                            "`e[2m"
+                        }
+                        'Italic' {
+                            "`e[3m"
+                        }
+                        'Underline' {
+                            "`e[4m"
+                        }
+                        'Strikethrough' {
+                            "`e[9m"
+                        }
+                        'BoldItalic' {
+                            "`e[1;3m"
+                        }
+                        default {
+                            ''
+                        }
+                    }
+                    $bgCode = ($segBg -and $segBg -cne 'Default') ? $PSStyle.Background.$segBg : ''
                     $color = if ($segment.Color -eq 'Default') {
                         $PSStyle.Reset
                     }
                     else {
-                        $PSStyle.Foreground.($segment.Color)
+                        ($hadStyle ? $PSStyle.Reset : '') + $PSStyle.Foreground.($segment.Color)
                     }
-                    $null = $builder.Append($color).Append((ConvertTo-HarnessSafeText $segment.Text))
+                    $null = $builder.Append($color).Append($bgCode).Append($sgr)
+                    if ($segUrl) {
+                        $null = $builder.Append("`e]8;;").Append($segUrl).Append("`e\").Append((ConvertTo-HarnessSafeText $segment.Text)).Append("`e]8;;`e\")
+                    }
+                    else {
+                        $null = $builder.Append((ConvertTo-HarnessSafeText $segment.Text))
+                    }
+                    $hadStyle = [bool]$sgr -or [bool]$bgCode
                 }
-                if ($i -eq $archiveRows.Count + $cursor -and (Get-TuiTextWidth -Text ($drawRows[$i].Segments.Text -join '')) -lt $Frame.Width) {
+                if ($Windows -and $i -eq $archiveRows.Count + $cursor -and (Get-TuiTextWidth -Text ($drawRows[$i].Segments.Text -join '')) -lt $Frame.Width) {
                     # A cursor past the last written character of its row is moved to the end of the text when the
                     # Windows console reflows on a resize; a no-break space, which it does not trim, keeps it in place.
                     $null = $builder.Append([char]0xA0)
                 }
             }
-            $null = $builder.Append($PSStyle.Reset)
+            if (-not $NoColor) {
+                $null = $builder.Append($PSStyle.Reset)
+            }
             if ($i -lt $end - 1) {
                 $null = $builder.Append("`r`n")
             }
@@ -192,8 +245,12 @@ function Get-TuiInlineDraw {
     elseif ($Previous.CursorRow -eq $cursor -and $Previous.CursorColumn -eq $Frame.CursorColumn) {
         $null = $builder.Clear()
     }
+    $outputText = $builder.ToString()
+    if ($SyncOutput -and -not $NoColor -and $outputText.Length -gt 0) {
+        $outputText = "`e[?2026h" + $outputText + "`e[?2026l"
+    }
     [pscustomobject]@{
-        Text  = $builder.ToString()
+        Text  = $outputText
         State = [pscustomobject]@{
             Rows = $rows; FullRows = $all; Archived = $archived; Width = $Frame.Width; Height = $Frame.Height
             CursorRow = $cursor; CursorColumn = $Frame.CursorColumn

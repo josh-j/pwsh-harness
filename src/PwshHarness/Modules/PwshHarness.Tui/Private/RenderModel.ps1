@@ -4,6 +4,11 @@ function Get-TuiRenderRecordExitCode {
     param($Record)
     $Record.Role -eq 'run' ? (Get-TuiDisplayValue -Value (Get-TuiDisplayValue $Record Metadata) -Name ExitCode -Default 0) : 0
 }
+function Get-TuiRenderRecordDiff {
+    [CmdletBinding()]
+    param($Record)
+    [bool](Get-TuiDisplayValue -Value $Record -Name Diff -Default $false)
+}
 function Get-TuiRenderBlocksKey {
     [CmdletBinding()]
     param([object[]]$Blocks)

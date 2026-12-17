@@ -6,10 +6,23 @@ function New-HarnessViewState {
     [CmdletBinding()]
     param($Session, $HarnessHost)
     $editor = [pscustomobject]@{
-        Cursor       = 0
-        History      = [Collections.Generic.List[string]]::new()
-        HistoryIndex = 0
-        Paste        = $false
+        Cursor           = 0
+        History          = [Collections.Generic.List[string]]::new()
+        PersistedHistory = [Collections.Generic.List[string]]::new()
+        HistoryLoaded    = $false
+        HistoryIndex     = 0
+        SavedDraft       = $null
+        Paste            = $false
+        BracketedPaste   = $false
+        PasteSequence    = ''
+        SoftWrap         = $true
+        UndoStack        = [Collections.Generic.List[object]]::new()
+        RedoStack        = [Collections.Generic.List[object]]::new()
+        KillRing         = [Collections.Generic.List[string]]::new()
+        LastEditKind     = ''
+        LastEditTime     = 0L
+        Search           = $null
+        ChordPrefix      = ''
     }
     $draft = @{ Buffer = [Text.StringBuilder]::new(); Snapshot = ''; Dirty = $false; HasText = $false }
     $editor | Add-Member ScriptProperty Text {
@@ -30,10 +43,21 @@ function New-HarnessViewState {
         $draft.HasText = $draft.HasText -or $value -match '\S'
     }.GetNewClosure()
     $editor | Add-Member ScriptMethod HasText { $draft.HasText }.GetNewClosure()
+    $editor | Add-Member ScriptMethod SnapshotDraft {
+        if ($draft.Dirty) {
+            $draft.Buffer.ToString()
+        }
+        else {
+            $draft.Snapshot
+        }
+    }.GetNewClosure()
     [pscustomobject]@{
         Commands            = @()
         Highlighters        = (New-TuiHighlightContext ($HarnessHost ? $HarnessHost.Highlighters.Snapshot() : @()))
-        Completion          = [pscustomobject]@{ Text = ''; Selected = 0; Closed = $false }
+        Completion          = [pscustomobject]@{ Text = ''; Selected = 0; Closed = $false; Paths = @(); PathSelected = 0; PathStart = 0; PathEnd = 0; PathText = ''; PathLive = $false; Args = @(); ArgSelected = 0; ArgStart = 0; ArgEnd = 0; ArgText = '' }
+        PathCandidates      = $null
+        CommandCompleter    = $null
+        ExternalEditor      = $null
         Editor              = $editor
         Viewport            = [pscustomobject]@{
             ScrollOffset = 0
@@ -65,6 +89,8 @@ function New-HarnessViewState {
             ReviewOnEmptyEnter    = $true
             ToolPreviewLines      = 4
             ConfiguredExpandTools = $false
+            Mouse                 = $false
+            CodeGutter            = $true
         }
         Spinner             = [pscustomobject]@{
             Index = 0
@@ -98,7 +124,7 @@ function New-HarnessViewState {
             NextPromptSummary = ''
         }
         ValidatedArchives   = @()
-        RenderCache         = [pscustomobject]@{ Width = 0; Height = 0; Ascii = $false; Expanded = $false; ReviewMode = $false; PreviewLines = 4; Start = 0; Records = @(); Transcript = $null; Streaming = $null }
+        RenderCache         = [pscustomobject]@{ Width = 0; Height = 0; Ascii = $false; CodeGutter = $true; Expanded = $false; ReviewMode = $false; PreviewLines = 4; Start = 0; Records = @(); Transcript = $null; Streaming = $null }
         ValidatedTranscript = $null
         PreparedLayout      = $null
         InputRevision       = 0L

@@ -1,7 +1,7 @@
 #Requires -Version 7.6
 # Shared helpers execute in this extension's scope: credentials and private caches are never borrowed.
-$shared = Join-Path $PSScriptRoot '../openai-compatible'
-foreach ($block in Get-HarnessScriptBlock -Path @('Request', 'ToolWire', 'ProviderErrors', 'Sse', 'HttpSupport', 'Usage').ForEach({ Join-Path $shared "$_.ps1" })) {
+Import-Module (Join-Path $PSScriptRoot '../../Modules/PwshHarness.ProviderWire/PwshHarness.ProviderWire.psd1') -Scope Local
+foreach ($block in Get-ProviderWireScriptBlock) {
     . $block
 }
 foreach ($block in Get-HarnessScriptBlock -Path @('Wire', 'Transport').ForEach({ Join-Path $PSScriptRoot "$_.ps1" })) {

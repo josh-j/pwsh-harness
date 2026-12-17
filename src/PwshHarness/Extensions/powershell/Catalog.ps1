@@ -378,10 +378,61 @@ function Get-PowerShellDeferredCatalog {
         throw 'Missing deferred catalog.'
     }
     if (-not $slot.Catalog) {
-        $slot.Catalog = New-PowerShellComposedCatalog $slot.Path $slot.DataDirectory -Live:$slot.Live -Core $slot.Core
+        $slot.Catalog = if ($slot.Path) {
+            New-PowerShellComposedCatalog $slot.Path $slot.DataDirectory -Live:$slot.Live -Core $slot.Core
+        }
+        else {
+            New-PowerShellHostCatalog -DataDirectory $slot.DataDirectory -Live:$slot.Live -Core $slot.Core
+        }
         $slot.Core = $null
     }
     return , $slot.Catalog
+}
+function New-PowerShellHostCatalog {
+    # Host-core catalog without a Windows overlay, for Linux and macOS target profiles.
+    [CmdletBinding()]
+    param([string]$DataDirectory, [switch]$Live, [switch]$Deferred, [hashtable]$Core)
+    if ($Deferred) {
+        $items = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        $items['Kind'] = 'LayeredCatalog'
+        $items['Provenance'] = $Live ? 'Captured' : 'Composed'
+        $result = [Collections.ObjectModel.ReadOnlyDictionary[string, object]]::new($items)
+        foreach ($name in $items.Keys) {
+            $result.PSObject.Properties.Add([Management.Automation.PSVariableProperty]::new([Management.Automation.PSVariable]::new($name, $items[$name], 'Constant')))
+        }
+        $script:DeferredCatalogs.Add($result, @{ Path = ''; DataDirectory = $DataDirectory; Live = [bool]$Live; Core = $Core; Catalog = $null })
+        $result.PSObject.Properties.Add([Management.Automation.PSScriptProperty]::new('Modules', { (Get-PowerShellDeferredCatalog $this).Modules }))
+        $result.PSObject.Properties.Add([Management.Automation.PSScriptProperty]::new('Entries', { (Get-PowerShellDeferredCatalog $this).Entries }))
+        $result.PSObject.Properties.Add([Management.Automation.PSScriptProperty]::new('LayerCounts', { (Get-PowerShellDeferredCatalog $this).LayerCounts }))
+        $result.PSObject.Properties.Add([Management.Automation.PSScriptProperty]::new('Cache', { (Get-PowerShellDeferredCatalog $this).Cache }))
+        $result.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('Resolve', { param([string]$Name) (Get-PowerShellDeferredCatalog $this).Resolve($Name) }))
+        $result.PSObject.Methods.Add([Management.Automation.PSScriptMethod]::new('HasModule', { param([string]$Name) (Get-PowerShellDeferredCatalog $this).HasModule($Name) }))
+        $result.PSObject.TypeNames.Insert(0, 'Harness.Frozen')
+        return , $result
+    }
+    $coreData = $Core ? $Core : (Get-PowerShellHostCoreCatalog $DataDirectory)
+    $layers = @(@{ Name = 'HostCore'; Commands = $coreData.Commands })
+    $modules = @($coreData.Modules)
+    $resolver = $null
+    $moduleResolver = $null
+    if ($Live) {
+        $layers += @{ Name = 'Live'; Commands = @{} }
+        $resolver = {
+            param($name)
+            $command = Get-Command -Name $name -ErrorAction Ignore | Select-Object -First 1
+            if ($command) {
+                ConvertTo-PowerShellCatalogEntry $command 'Live'
+            }
+        }
+        $moduleResolver = {
+            param($name)
+            @(Get-Module -ListAvailable -Name $name).Count -gt 0
+        }
+    }
+    $coreHash = Get-HarnessSha256 -Bytes ([IO.File]::ReadAllBytes($coreData.CachePath)) -Uppercase
+    $frozenKey = "host-catalog-v1:$coreHash"
+    New-PowerShellLayeredCatalog -Layers $layers -Modules $modules -Cache $coreData -LiveResolver $resolver `
+        -ModuleResolver $moduleResolver -FrozenKey $frozenKey
 }
 function New-PowerShellLiveCatalog {
     [CmdletBinding()]

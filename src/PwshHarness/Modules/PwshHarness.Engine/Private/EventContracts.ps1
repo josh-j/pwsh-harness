@@ -120,7 +120,7 @@ function Initialize-EngineEventSchema {
     $nullableObject = @{ Type = [object]; Nullable = $true }
     $schemas = @{
         SessionStarted = @{ SessionId = [string] }; SessionEnded = @{ SessionId = [string] }
-        TurnStarted            = @{ SessionId = [string]; Prompt = [string]; Resumed = @{ Type = [bool]; Required = $false } }
+        TurnStarted            = @{ SessionId = [string]; Prompt = [string]; Resumed = @{ Type = [bool]; Required = $false }; Images = @{ Type = [Collections.IEnumerable]; Required = $false } }
         ActionRequested        = @{ SessionId = [string]; Name = [string]; CodeBlock = [object] }
         ActionCompleted        = @{ SessionId = [string]; Name = [string]; Result = $nullableObject }
         ExtensionFaulted       = @{ Extension = [string]; Name = [string]; Message = [string]; Time = [datetime]; Detail = @{ Type = [string]; Required = $false }; Terminating = @{ Type = [bool]; Required = $false }; Warning = @{ Type = [bool]; Required = $false }; Retrying = @{ Type = [bool]; Required = $false } }
@@ -132,13 +132,13 @@ function Initialize-EngineEventSchema {
         ChunkReceived          = @{ SessionId = [string]; Text = [string]; Usage = $nullableObject; Done = [bool]; FinishReason = [string] }
         AgentRunStarted        = @{ SessionId = [string]; Run = [object] }
         AgentRunStopped        = @{ SessionId = [string]; RunId = [string]; Summary = [object] }
-        AgentToolStarted       = @{ SessionId = [string]; RunId = [string]; Call = [object] }
-        AgentToolCompleted     = @{ SessionId = [string]; RunId = [string]; Result = [object] }
+        AgentToolStarted       = @{ SessionId = [string]; RunId = [string]; Call = [object]; Delegated = @{ Type = [bool]; Required = $false } }
+        AgentToolCompleted     = @{ SessionId = [string]; RunId = [string]; Result = [object]; Delegated = @{ Type = [bool]; Required = $false } }
         AgentTaskCompleted     = @{ SessionId = [string]; RunId = [string]; Result = [object] }
         ResponseReceived       = @{ Text = [string]; Usage = $nullableObject; FinishReason = [string]; Metadata = $optionalObject }
         RequestPrepared        = @{ Messages = [Collections.IEnumerable]; Model = [string]; Config = [Collections.IDictionary]; State = $nullableObject; Prompt = [string]
             RepairAttempt = [int]; Profile = $nullableObject; Pump = $nullableObject; SessionId = [string]; InputBudget = $optionalObject; CandidateIndex = @{Type = [int]; Required = $false }
-            AgentTools = $optionalObject; AgentMessages = $optionalObject; BeforeRequest = $optionalObject
+            AgentTools = $optionalObject; BeforeRequest = $optionalObject
         }
         TurnCompleted          = @{ Text = [string]; CodeBlocks = [Collections.IEnumerable]; Diagnostics = [Collections.IEnumerable]; Validation = [Collections.IEnumerable]
             Requests = [Collections.IEnumerable]; Usage = $nullableObject; Provider = [string]; Model = [string]; RepairAttempts = [int]; ProcessorErrors = [Collections.IEnumerable]; Response = $nullableObject
